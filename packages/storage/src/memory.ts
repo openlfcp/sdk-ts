@@ -62,50 +62,193 @@ interface State {
   readonly conflicts: Map<string, ControlConflictRow>;
   /** resource hex -> epoch -> row */
   readonly epochs: Map<string, Map<bigint, EpochRow>>;
-  readonly units: Map<string, StoredDataUnit>;
+  readonly units: UnitTable;
   readonly keyPackages: Map<string, KeyPackageRow>;
   readonly snapshots: Map<string, SnapshotRow>;
   readonly resources: Map<string, ResourceRow>;
   readonly routes: Map<string, RouteRow>;
-  /** insertion order is enqueue order */
   readonly outbound: Map<string, OutboundItem>;
+  /** enqueue ordinal per outbound item; list() order. Monotonic, never reused, so rollback cannot reorder. */
+  readonly outboundOrder: Map<string, number>;
   readonly checkpoints: Map<string, ProfileCheckpoint>;
   readonly syncStates: Map<string, SyncStateRow>;
   readonly marks: Map<string, string>;
 }
 
-const emptyState = (): State => ({
-  records: new Map(),
-  heads: new Map(),
-  conflicts: new Map(),
-  epochs: new Map(),
-  units: new Map(),
-  keyPackages: new Map(),
-  snapshots: new Map(),
-  resources: new Map(),
-  routes: new Map(),
-  outbound: new Map(),
-  checkpoints: new Map(),
-  syncStates: new Map(),
-  marks: new Map(),
+/** Undo log of the batch in flight; null outside commit(). */
+interface Journal {
+  log: (() => void)[] | null;
+}
+
+/**
+ * A Map that records an inverse of every mutation while a batch is open, so a
+ * failed batch is rolled back by replaying the inverses instead of staging a
+ * copy of the whole state. Cost per write is O(1).
+ */
+class TrackedMap<K, V> extends Map<K, V> {
+  constructor(protected readonly journal: Journal) {
+    super();
+  }
+  override set(key: K, value: V): this {
+    const log = this.journal.log;
+    if (log !== null) {
+      const had = Map.prototype.has.call(this, key);
+      const old = Map.prototype.get.call(this, key) as V;
+      log.push(() => {
+        if (had) Map.prototype.set.call(this, key, old);
+        else Map.prototype.delete.call(this, key);
+      });
+    }
+    return super.set(key, value);
+  }
+  override delete(key: K): boolean {
+    const log = this.journal.log;
+    if (log !== null && Map.prototype.has.call(this, key)) {
+      const old = Map.prototype.get.call(this, key) as V;
+      log.push(() => {
+        Map.prototype.set.call(this, key, old);
+      });
+    }
+    return super.delete(key);
+  }
+}
+
+interface ActorIndex {
+  readonly ids: Set<string>;
+  /** highest stored actorSeq; undefined = not computed */
+  maxSeq: bigint | undefined;
+  /** unit id of the accepted unit with the highest actorSeq; null = none; undefined = not computed */
+  latest: string | null | undefined;
+}
+
+/** Data Units with secondary indexes by (resource, actor, seq) and (resource, actor). */
+class UnitTable extends TrackedMap<string, StoredDataUnit> {
+  readonly #slots = new Map<string, string[]>();
+  readonly #actors = new Map<string, ActorIndex>();
+
+  #actorOf(u: DataUnitRow): ActorIndex {
+    const key = `${hex(u.resourceId)}:${hex(u.actor)}`;
+    let idx = this.#actors.get(key);
+    if (idx === undefined) {
+      idx = { ids: new Set(), maxSeq: undefined, latest: undefined };
+      this.#actors.set(key, idx);
+    }
+    return idx;
+  }
+
+  #index(id: string, u: StoredDataUnit): void {
+    const slot = tuple(u.resourceId, u.actor, u.actorSeq);
+    const ids = this.#slots.get(slot);
+    if (ids === undefined) this.#slots.set(slot, [id]);
+    else ids.push(id);
+    const a = this.#actorOf(u);
+    a.ids.add(id);
+    a.maxSeq = undefined;
+    a.latest = undefined;
+  }
+
+  #unindex(id: string, u: StoredDataUnit): void {
+    const slot = tuple(u.resourceId, u.actor, u.actorSeq);
+    const ids = this.#slots.get(slot);
+    if (ids !== undefined) {
+      const rest = ids.filter((x) => x !== id);
+      if (rest.length === 0) this.#slots.delete(slot);
+      else this.#slots.set(slot, rest);
+    }
+    const a = this.#actorOf(u);
+    a.ids.delete(id);
+    a.maxSeq = undefined;
+    a.latest = undefined;
+  }
+
+  override set(id: string, u: StoredDataUnit): this {
+    const old = Map.prototype.get.call(this, id) as StoredDataUnit | undefined;
+    super.set(id, u);
+    const log = this.journal.log;
+    if (old === undefined) {
+      this.#index(id, u);
+      if (log !== null) log.push(() => this.#unindex(id, u));
+    } else {
+      this.#actorOf(u).latest = undefined;
+      if (log !== null)
+        log.push(() => {
+          this.#actorOf(u).latest = undefined;
+        });
+    }
+    return this;
+  }
+
+  override delete(id: string): boolean {
+    const old = Map.prototype.get.call(this, id) as StoredDataUnit | undefined;
+    const had = super.delete(id);
+    if (old !== undefined) {
+      this.#unindex(id, old);
+      this.journal.log?.push(() => this.#index(id, old));
+    }
+    return had;
+  }
+
+  /** Units of one slot, ordered by unit ID. */
+  at(resource: Uint8Array, actor: Uint8Array, seq: bigint): StoredDataUnit[] {
+    return (this.#slots.get(tuple(resource, actor, seq)) ?? [])
+      .map((id) => Map.prototype.get.call(this, id) as StoredDataUnit)
+      .sort((a, b) => byBytes(a.unitId, b.unitId));
+  }
+
+  ofActor(resource: Uint8Array, actor: Uint8Array): StoredDataUnit[] {
+    const a = this.#actors.get(`${hex(resource)}:${hex(actor)}`);
+    return a === undefined
+      ? []
+      : [...a.ids].map((id) => Map.prototype.get.call(this, id) as StoredDataUnit);
+  }
+
+  /** Highest stored actorSeq of this actor in this resource (0 when none). */
+  maxSeq(resource: Uint8Array, actor: Uint8Array): bigint {
+    const a = this.#actors.get(`${hex(resource)}:${hex(actor)}`);
+    if (a === undefined) return 0n;
+    if (a.maxSeq === undefined) {
+      let m = 0n;
+      for (const u of this.ofActor(resource, actor))
+        if (BigInt(u.actorSeq) > m) m = BigInt(u.actorSeq);
+      a.maxSeq = m;
+    }
+    return a.maxSeq;
+  }
+
+  /** The accepted unit with the highest actorSeq. */
+  latestAccepted(resource: Uint8Array, actor: Uint8Array): StoredDataUnit | undefined {
+    const a = this.#actors.get(`${hex(resource)}:${hex(actor)}`);
+    if (a === undefined) return undefined;
+    if (a.latest === undefined) {
+      let latest: StoredDataUnit | undefined;
+      for (const u of this.ofActor(resource, actor))
+        if (u.accepted && (latest === undefined || u.actorSeq > latest.actorSeq)) latest = u;
+      a.latest = latest === undefined ? null : hex(latest.unitId);
+    }
+    return a.latest === null
+      ? undefined
+      : (Map.prototype.get.call(this, a.latest) as StoredDataUnit);
+  }
+}
+
+const emptyState = (j: Journal): State => ({
+  records: new TrackedMap(j),
+  heads: new TrackedMap(j),
+  conflicts: new TrackedMap(j),
+  epochs: new TrackedMap(j),
+  units: new UnitTable(j),
+  keyPackages: new TrackedMap(j),
+  snapshots: new TrackedMap(j),
+  resources: new TrackedMap(j),
+  routes: new TrackedMap(j),
+  outbound: new TrackedMap(j),
+  outboundOrder: new TrackedMap(j),
+  checkpoints: new TrackedMap(j),
+  syncStates: new TrackedMap(j),
+  marks: new TrackedMap(j),
 });
 
-/** Rows are immutable, so a staged copy of the maps is enough for all-or-nothing batches. */
-const stage = (s: State): State => ({
-  records: new Map(s.records),
-  heads: new Map(s.heads),
-  conflicts: new Map(s.conflicts),
-  epochs: new Map([...s.epochs].map(([k, v]) => [k, new Map(v)])),
-  units: new Map(s.units),
-  keyPackages: new Map(s.keyPackages),
-  snapshots: new Map(s.snapshots),
-  resources: new Map(s.resources),
-  routes: new Map(s.routes),
-  outbound: new Map(s.outbound),
-  checkpoints: new Map(s.checkpoints),
-  syncStates: new Map(s.syncStates),
-  marks: new Map(s.marks),
-});
+let outboundOrdinal = 0;
 
 /** Stores an immutable object under its ID; the same ID with other bytes is refused. */
 function putImmutable<T extends { readonly bytes: Uint8Array }>(
@@ -137,7 +280,7 @@ function apply(s: State, w: StorageWrite): void {
       return;
     case "put-epoch": {
       const key = hex(w.resourceId);
-      const epochs = s.epochs.get(key) ?? new Map<bigint, EpochRow>();
+      const epochs = new Map<bigint, EpochRow>(s.epochs.get(key));
       const stored = epochs.get(BigInt(w.epoch.epoch));
       epochs.set(
         BigInt(w.epoch.epoch),
@@ -197,6 +340,8 @@ function apply(s: State, w: StorageWrite): void {
       s.routes.set(hex(w.resourceId), own(w.route));
       return;
     case "enqueue":
+      if (!s.outbound.has(hex(w.item.itemId)))
+        s.outboundOrder.set(hex(w.item.itemId), ++outboundOrdinal);
       putImmutable(s.outbound, w.item.itemId, w.item, "outbound item");
       return;
     case "update-outbound": {
@@ -217,6 +362,7 @@ function apply(s: State, w: StorageWrite): void {
     }
     case "dequeue":
       s.outbound.delete(hex(w.itemId));
+      s.outboundOrder.delete(hex(w.itemId));
       return;
     case "put-profile-checkpoint":
       s.checkpoints.set(hex(w.checkpoint.resourceId), own(w.checkpoint));
@@ -235,7 +381,11 @@ function apply(s: State, w: StorageWrite): void {
         string,
         { readonly resourceId: Uint8Array }
       >[])
-        for (const [k, v] of map) if (of(v)) map.delete(k);
+        for (const [k, v] of [...map]) {
+          if (!of(v)) continue;
+          map.delete(k);
+          if (map === (s.outbound as unknown)) s.outboundOrder.delete(k);
+        }
       for (const map of [
         s.heads,
         s.conflicts,
@@ -281,7 +431,8 @@ const ACCEPTED_ORDER = (a: StoredDataUnit, b: StoredDataUnit): number =>
  * results.
  */
 export class InMemoryLfcpStorage implements LfcpStorage {
-  #state: State = emptyState();
+  readonly #journal: Journal = { log: null };
+  #state: State = emptyState(this.#journal);
   readonly #actorCounter = new InMemoryActorSequenceReservation();
   readonly #snapshotCounter = new InMemorySnapshotSequenceReservation();
 
@@ -289,9 +440,7 @@ export class InMemoryLfcpStorage implements LfcpStorage {
   readonly actorSequences: ActorSequenceReservation = {
     reserveNext: async (resource, principal) => {
       const next = await this.#actorCounter.reserveNext(resource, principal);
-      const max = [...this.#state.units.values()]
-        .filter((u) => bytesEqual(u.resourceId, resource) && bytesEqual(u.actor, principal))
-        .reduce((m, u) => (u.actorSeq > m ? BigInt(u.actorSeq) : m), 0n);
+      const max = this.#state.units.maxSeq(resource, principal);
       if (next <= max)
         throw new LfcpError(
           "SEQUENCE_REUSE",
@@ -322,7 +471,7 @@ export class InMemoryLfcpStorage implements LfcpStorage {
   };
 
   commit(writes: readonly StorageWrite[]): Promise<CommitResult> {
-    const next = stage(this.#state);
+    const next = this.#state;
     for (const w of writes) {
       if (w.op !== "set-control-head") continue;
       const current = next.heads.get(hex(w.resourceId))?.head ?? null;
@@ -369,15 +518,7 @@ export class InMemoryLfcpStorage implements LfcpStorage {
     }
     for (const w of writes) {
       if (w.op !== "expect-previous-unit") continue;
-      let latest: StoredDataUnit | undefined;
-      for (const u of next.units.values())
-        if (
-          u.accepted &&
-          bytesEqual(u.resourceId, w.resourceId) &&
-          bytesEqual(u.actor, w.actor) &&
-          (latest === undefined || u.actorSeq > latest.actorSeq)
-        )
-          latest = u;
+      const latest = next.units.latestAccepted(w.resourceId, w.actor);
       const current = latest?.unitId ?? null;
       const matches =
         current === null
@@ -394,12 +535,16 @@ export class InMemoryLfcpStorage implements LfcpStorage {
           }),
         );
     }
+    const log: (() => void)[] = [];
+    this.#journal.log = log;
     try {
       for (const w of writes) apply(next, w);
     } catch (e) {
+      for (let i = log.length - 1; i >= 0; i--) (log[i] as () => void)();
       return Promise.reject(e);
+    } finally {
+      this.#journal.log = null;
     }
-    this.#state = next;
     return Promise.resolve(Object.freeze({ ok: true }));
   }
 
@@ -435,12 +580,10 @@ export class InMemoryLfcpStorage implements LfcpStorage {
       Promise.resolve(this.#at(resource, actor, seq).map(own)),
     range: (resource: ResourceId, actor: PrincipalId, from: ActorSequence, to: ActorSequence) =>
       Promise.resolve(
-        this.#units(
-          (u) =>
-            bytesEqual(u.resourceId, resource) &&
-            bytesEqual(u.actor, actor) &&
-            u.actorSeq >= from &&
-            u.actorSeq <= to,
+        this.#sorted(
+          this.#state.units
+            .ofActor(resource, actor)
+            .filter((u) => u.actorSeq >= from && u.actorSeq <= to),
         ),
       ),
     withStatus: (resource: ResourceId, status: DataUnitStatus) =>
@@ -452,9 +595,7 @@ export class InMemoryLfcpStorage implements LfcpStorage {
     recordSeen: (unit: DataUnitRow): Promise<SeenRecord> => {
       const firstSeen = !this.#state.units.has(hex(unit.unitId));
       if (firstSeen) {
-        const next = stage(this.#state);
-        apply(next, { op: "put-data-unit", unit, status: "seen" });
-        this.#state = next;
+        apply(this.#state, { op: "put-data-unit", unit, status: "seen" });
       } else if (
         !bytesEqual((this.#state.units.get(hex(unit.unitId)) as StoredDataUnit).bytes, unit.bytes)
       ) {
@@ -473,14 +614,15 @@ export class InMemoryLfcpStorage implements LfcpStorage {
   };
 
   #at(resource: ResourceId, actor: PrincipalId, seq: ActorSequence): StoredDataUnit[] {
-    const key = tuple(resource, actor, seq);
-    return [...this.#state.units.values()]
-      .filter((u) => tuple(u.resourceId, u.actor, u.actorSeq) === key)
-      .sort((a, b) => byBytes(a.unitId, b.unitId));
+    return this.#state.units.at(resource, actor, BigInt(seq));
+  }
+
+  #sorted(units: StoredDataUnit[]): StoredDataUnit[] {
+    return units.sort(ACCEPTED_ORDER).map(own);
   }
 
   #units(keep: (u: StoredDataUnit) => boolean): StoredDataUnit[] {
-    return [...this.#state.units.values()].filter(keep).sort(ACCEPTED_ORDER).map(own);
+    return this.#sorted([...this.#state.units.values()].filter(keep));
   }
 
   readonly keyPackages = {
@@ -543,9 +685,14 @@ export class InMemoryLfcpStorage implements LfcpStorage {
   readonly outbound = {
     list: (resource?: ResourceId) =>
       Promise.resolve(
-        [...this.#state.outbound.values()]
-          .filter((o) => resource === undefined || bytesEqual(o.resourceId, resource))
-          .map(own),
+        [...this.#state.outbound]
+          .filter(([, o]) => resource === undefined || bytesEqual(o.resourceId, resource))
+          .sort(
+            ([a], [b]) =>
+              (this.#state.outboundOrder.get(a) as number) -
+              (this.#state.outboundOrder.get(b) as number),
+          )
+          .map(([, o]) => own(o)),
       ),
     get: (id: Hash32) => Promise.resolve(copyOf(this.#state.outbound.get(hex(id)))),
   };
