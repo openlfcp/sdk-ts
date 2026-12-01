@@ -56,6 +56,41 @@ describe("InMemoryLfcpStorage scaling", () => {
     expect(at40k).toBeLessThan(Math.max(at5k * 3, 0.05));
   }, 120_000);
 
+  it("expect-previous-unit and reserveNext stay flat on the write path", async () => {
+    const storage = new InMemoryLfcpStorage();
+    let seq = 1;
+    const fill = async (to: number) => {
+      for (; seq <= to; seq++)
+        await storage.commit([
+          { op: "put-data-unit", unit: row(seq), status: "seen" },
+          { op: "set-accepted", unitId: row(seq).unitId, accepted: true },
+        ]);
+    };
+    const measure = async (): Promise<number> => {
+      const ops = 500;
+      const t0 = performance.now();
+      for (let i = 0; i < ops; i++, seq++) {
+        await storage.commit([
+          {
+            op: "expect-previous-unit",
+            resourceId: resource,
+            actor,
+            previous: row(seq - 1).unitId,
+          },
+          { op: "put-data-unit", unit: row(seq), status: "seen" },
+          { op: "set-accepted", unitId: row(seq).unitId, accepted: true },
+        ]);
+        await storage.actorSequences.reserveNext(resource, actor).catch(() => undefined);
+      }
+      return (performance.now() - t0) / ops;
+    };
+    await fill(5000);
+    const at5k = await measure();
+    await fill(40000);
+    const at40k = await measure();
+    expect(at40k).toBeLessThan(Math.max(at5k * 3, 0.05));
+  }, 120_000);
+
   it("a failed batch rolls back every write, indexes included", async () => {
     const storage = new InMemoryLfcpStorage();
     await storage.dataUnits.recordSeen(row(1));

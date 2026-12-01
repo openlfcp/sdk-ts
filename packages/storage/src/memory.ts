@@ -143,8 +143,22 @@ class UnitTable extends TrackedMap<string, StoredDataUnit> {
     else ids.push(id);
     const a = this.#actorOf(u);
     a.ids.add(id);
-    a.maxSeq = undefined;
-    a.latest = undefined;
+    // keep cached aggregates warm: inserts only ever raise them
+    if (a.maxSeq !== undefined && BigInt(u.actorSeq) > a.maxSeq) a.maxSeq = BigInt(u.actorSeq);
+    this.#noteAccepted(a, id, u);
+  }
+
+  /** Folds one stored row into the cached latest-accepted pointer; falls back to a rescan on ties. */
+  #noteAccepted(a: ActorIndex, id: string, u: StoredDataUnit): void {
+    if (a.latest === undefined) return;
+    const cur =
+      a.latest === null ? undefined : (Map.prototype.get.call(this, a.latest) as StoredDataUnit);
+    if (a.latest === id) {
+      if (!u.accepted) a.latest = undefined;
+    } else if (u.accepted) {
+      if (cur === undefined || u.actorSeq > cur.actorSeq) a.latest = id;
+      else if (u.actorSeq === cur.actorSeq) a.latest = undefined;
+    }
   }
 
   #unindex(id: string, u: StoredDataUnit): void {
@@ -169,7 +183,7 @@ class UnitTable extends TrackedMap<string, StoredDataUnit> {
       this.#index(id, u);
       if (log !== null) log.push(() => this.#unindex(id, u));
     } else {
-      this.#actorOf(u).latest = undefined;
+      this.#noteAccepted(this.#actorOf(u), id, u);
       if (log !== null)
         log.push(() => {
           this.#actorOf(u).latest = undefined;
