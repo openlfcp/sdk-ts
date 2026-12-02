@@ -2553,12 +2553,10 @@ export class SyncClient {
           return false; // malformed: the applier reports it
         }
       });
-      // Covered units are checked one by one (acceptCovered): their
-      // signatures are pre-verified together, as receiveBatch does its own.
-      await ctx.binding.applier.prepare(
-        view,
-        units.filter((_, i) => covered[i]),
-      );
+      // Every signature of the DATA_BATCH, covered (acceptCovered) or not
+      // (receiveBatch), is pre-verified in one pass; the ordered checks below
+      // use these answers, and receiveBatch finds its own already there.
+      await ctx.binding.applier.prepare(view, units);
       for (const [i, bytes] of units.entries()) {
         if (!covered[i]) {
           run.push(bytes);
