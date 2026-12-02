@@ -1962,7 +1962,11 @@ export class SyncClient {
     const early = ctx.early;
     ctx.early = [];
     await this.#dataRound(ctx);
-    for (const batch of early) await this.#onUnits(ctx, batch);
+    // Each queued DATA_BATCH on its own (one transaction and one pre-verify
+    // pass each), but the round is judged once, after all of them: a batch
+    // that completes the round may leave a unit held for a later queued one.
+    for (const batch of early) await this.#onUnits(ctx, batch, false);
+    await this.#roundCheck(ctx);
   }
 
   /** The offered Snapshot holds units we lack, we can load it, and we did not load it before. */
@@ -2521,7 +2525,11 @@ export class SyncClient {
     return out;
   }
 
-  async #onUnits(ctx: ResourceContext, units: readonly Uint8Array[]): Promise<void> {
+  async #onUnits(
+    ctx: ResourceContext,
+    units: readonly Uint8Array[],
+    roundCheck = true,
+  ): Promise<void> {
     const view = ctx.view;
     if (
       view === null ||
@@ -2593,6 +2601,11 @@ export class SyncClient {
       this.#refreshSection(ctx);
     }
     if (needControl) this.#refreshControl(ctx);
+    if (roundCheck) await this.#roundCheck(ctx);
+  }
+
+  /** The data round got every unit it asked for: start the next one. */
+  async #roundCheck(ctx: ResourceContext): Promise<void> {
     if (
       ctx.state === "DATA_SYNC" &&
       ctx.expected.length > 0 &&

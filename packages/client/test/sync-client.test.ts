@@ -656,6 +656,88 @@ describe("SyncClient (LFCP-039a) on a fake server", () => {
     expect(owner.sync.resourceState(chain.R)).toBe("LIVE");
   });
 
+  it("judges the data round once after draining queued DATA_BATCHes (E-030p2 F4)", async () => {
+    const server = new FakeServer();
+    const clock = { t: 0 };
+    const chain = chainFor(209);
+    const owner = client(OWNER, server, clock);
+    await ownerState(owner, chain);
+    const v = chain.view();
+    const remote = new InMemoryLfcpStorage();
+    const base = { view: v, controlHead: v.state.head, actor: OWNER.signer, dek: DEK0 };
+    const u: Uint8Array[] = [];
+    let previousUnitId: DataUnitId | null = null;
+    for (const value of ["one", "two", "three"]) {
+      const q: { bytes: Uint8Array; unitId: DataUnitId } = await createQueuedDataUnit(remote, {
+        ...base,
+        profile: TEXT,
+        previousUnitId,
+        value,
+      });
+      u.push(q.bytes);
+      previousUnitId = q.unitId;
+    }
+    const [u1, u2, u3] = u as [Uint8Array, Uint8Array, Uint8Array];
+    const covered = [{ principalId: OWNER.signer.descriptor.principalId, contiguous: 1n }];
+    const snapshot = await createSnapshot({
+      ...base,
+      publisher: OWNER.signer,
+      frontier: covered,
+      profile: TEXT,
+      value: "snap",
+      sequences: new InMemorySnapshotSequenceReservation(),
+    });
+    hostOf(server, chain, u);
+    const answer = server.onMessage;
+    server.onMessage = (m, sv) => {
+      if (m.type === "RESOURCE_OPEN") {
+        // The server announces 1 and 3; 2 arrives later, in its own DATA_BATCH.
+        sv.reply(m, "RESOURCE_OPENED", {
+          resourceId: chain.R,
+          heads: [{ seq: v.state.seq, recordId: v.state.head }],
+          haves: [
+            {
+              principalId: OWNER.signer.descriptor.principalId,
+              contiguous: 1n,
+              ranges: [[3n, 3n]],
+            },
+          ],
+          snapshot: { snapshotId: snapshot.snapshotId, dataEpoch: 0n, frontier: covered },
+        });
+        return [];
+      }
+      if (m.type === "SNAPSHOT_GET") {
+        // Pushed while the Snapshot is outstanding, so they wait in the queue.
+        sv.push(createMessage("DATA_BATCH", { resourceId: chain.R, objects: [u1, u3] }));
+        sv.push(createMessage("DATA_BATCH", { resourceId: chain.R, objects: [u2] }));
+        sv.reply(m, "SNAPSHOT", { resourceId: chain.R, snapshot: snapshot.bytes });
+        return [];
+      }
+      if (m.type === "DATA_GET") return []; // the queued batches already hold everything
+      return answer(m, sv);
+    };
+    const binding = owner.binding(chain.R);
+    owner.sync.open({
+      ...binding,
+      snapshot: { codec: TEXT, load: () => undefined, current: () => "" },
+    } as never);
+    owner.sync.start();
+    await settle(300);
+    await owner.sync.idle();
+    // The first queued batch completes the round with 3 held for 2; the round
+    // is judged after the second, so 3 is not asked for again.
+    expect(
+      server.of("DATA_GET").map((m) => m.body.ranges.map((r) => [Number(r.start), Number(r.end)])),
+    ).toEqual([
+      [
+        [1, 1],
+        [3, 3],
+      ],
+    ]);
+    expect(owner.merged).toEqual(["two", "three"]);
+    expect(owner.sync.resourceState(chain.R)).toBe("LIVE");
+  });
+
   it("fetches missing ranges when the server's Have is ahead while LIVE (§69)", async () => {
     const server = new FakeServer();
     const clock = { t: 0 };
