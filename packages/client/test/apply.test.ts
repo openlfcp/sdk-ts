@@ -379,6 +379,20 @@ describe("DataUnitApplier.receiveBatch", () => {
     expect(log.merged).toEqual(["a", "b", "c"]);
   });
 
+  it("rejects a bad signature in a batch exactly as one unit at a time does (pre-verified in parallel)", async () => {
+    const u = (await units("a", "b", "c", "d")).map((x) => Uint8Array.from(x.bytes));
+    const bad = u[1] as Uint8Array;
+    bad[bad.length - 40] = (bad[bad.length - 40] as number) ^ 1; // inside S: still S < L
+    const batched = await applier(batchHandler({ calls: 0, merged: [] })).receiveBatch(VIEW, u);
+    const single = applier(textHandler([]));
+    const alone = [];
+    for (const bytes of u) alone.push(await single.receive(VIEW, bytes));
+    expect(batched.map((o) => o.kind)).toEqual(["applied", "rejected", "held", "held"]);
+    expect(alone.map((o) => o.kind)).toEqual(batched.map((o) => o.kind));
+    expect(batched[1]).toEqual(alone[1]);
+    expect(batched[1]).toMatchObject({ wireCode: "INVALID_SIGNATURE" });
+  });
+
   it("falls back to one unit at a time without applyBatch, or when it throws", async () => {
     const plain: string[] = [];
     const u = await units("a", "boom", "b");

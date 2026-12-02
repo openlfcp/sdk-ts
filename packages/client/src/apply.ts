@@ -34,6 +34,7 @@ import {
   dataUnitAad,
   type Parsed,
   parseDataUnit,
+  prepareDataUnits,
   type ReceivedDataUnit,
   receiveDataUnit,
 } from "@openlfcp/wire";
@@ -524,6 +525,13 @@ export class DataUnitApplier {
       for (const [index, outcome] of await this.#applyStaged(view, handler, batch))
         outcomes[index] = outcome;
     };
+    // The signatures are checked in parallel off the main thread first; the
+    // checks below still run in order and use those answers.
+    await prepareDataUnits(
+      view,
+      units.flatMap(({ parsed }) => (parsed === undefined ? [] : [parsed])),
+      this.#options,
+    );
     for (const [index, { bytes, parsed }] of units.entries()) {
       const v = await this.#verify(view, bytes, parsed);
       if ("outcome" in v) outcomes[index] = v.outcome;
