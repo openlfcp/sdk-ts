@@ -22,7 +22,13 @@ import {
 import { ABILITY, hasAbility } from "./capability.js";
 import { cborMap, decodeStrict, encode } from "./cbor/index.js";
 import type { ControlState } from "./chain.js";
-import { prepareSignedObject, type Signer, signObject, verifySignedObject } from "./cose.js";
+import {
+  prepareSignedObject,
+  prepareSignedObjects,
+  type Signer,
+  signObject,
+  verifySignedObject,
+} from "./cose.js";
 import { type ControlView, classifyDataUnit } from "./epoch.js";
 import {
   type DataUnitPayload,
@@ -354,6 +360,41 @@ type Verified =
   | DataUnitRejected
   | DataUnitEquivocation;
 
+/** The Principal a unit claims as its actor, resolved as step 2 does; undefined if unknown. */
+function actorOf(
+  view: ControlView,
+  p: DataUnitPayload,
+  options: DataUnitCheckOptions,
+): PrincipalDescriptor | undefined {
+  const actor =
+    view.state.principals.get(toHex(p.actor)) ?? options.resolvePrincipal?.(p.actor) ?? undefined;
+  return actor !== undefined && bytesEqual(actor.principalId, p.actor) ? actor : undefined;
+}
+
+/**
+ * Pre-verifies, in parallel, the signatures of units a receive step holds
+ * together (one DATA_BATCH), each against the actor `view` gives it. The
+ * checks that follow (checkDataUnit, receiveDataUnit) still run unit by
+ * unit, in order, and give the same answers; they only use these. Never
+ * throws; a unit that does not resolve is left to its own check.
+ */
+export async function prepareDataUnits(
+  view: ControlView,
+  units: readonly Parsed<DataUnitPayload>[],
+  options: DataUnitCheckOptions = {},
+): Promise<void> {
+  try {
+    const objects = [];
+    for (const parsed of units) {
+      const signer = actorOf(view, parsed.payload, options);
+      if (signer !== undefined) objects.push({ object: parsed.signed, signer });
+    }
+    await prepareSignedObjects(objects);
+  } catch {
+    // nothing pre-verified: each unit's own check decides.
+  }
+}
+
 /** Steps 1-4 and the equivocation check. */
 async function verifyUnit(
   view: ControlView,
@@ -372,9 +413,8 @@ async function verifyUnit(
       return rejected("MALFORMED", "MALFORMED_MESSAGE", e instanceof Error ? e.message : String(e));
     }
   const p = parsed.payload;
-  const actor =
-    view.state.principals.get(toHex(p.actor)) ?? options.resolvePrincipal?.(p.actor) ?? undefined;
-  if (actor === undefined || !bytesEqual(actor.principalId, p.actor))
+  const actor = actorOf(view, p, options);
+  if (actor === undefined)
     return rejected(
       "UNKNOWN_ACTOR",
       "MISSING_DEPENDENCY",

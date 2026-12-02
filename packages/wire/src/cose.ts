@@ -6,7 +6,13 @@ import {
   type PrincipalId,
   principalId,
 } from "@openlfcp/core";
-import { prepareEd25519Verify, type SigningKeyPair, sha256, verifyEd25519 } from "@openlfcp/crypto";
+import {
+  prepareEd25519Verify,
+  prepareEd25519VerifyMany,
+  type SigningKeyPair,
+  sha256,
+  verifyEd25519,
+} from "@openlfcp/crypto";
 import {
   type CborValue,
   cborMap,
@@ -206,6 +212,30 @@ export async function prepareSignedObject(
     sigStructureBytes(object.protectedBytes, object.payloadBytes),
     object.signature,
   );
+}
+
+/**
+ * Pre-verifies the signatures of many objects in parallel (Node's crypto
+ * thread pool, or WebCrypto), each against the Principal expected to have
+ * signed it, so that the `verifySignedObject` calls that follow, in their
+ * own order, use those answers. It changes no answer and never throws.
+ */
+export async function prepareSignedObjects(
+  objects: readonly { readonly object: SignedObject; readonly signer: PrincipalDescriptor }[],
+): Promise<void> {
+  try {
+    await prepareEd25519VerifyMany(
+      objects
+        .filter(({ object, signer }) => bytesEqual(object.kid, signer.principalId))
+        .map(({ object, signer }) => ({
+          publicKey: signer.ed25519PublicKey,
+          message: sigStructureBytes(object.protectedBytes, object.payloadBytes),
+          signature: object.signature,
+        })),
+    );
+  } catch {
+    // nothing pre-verified: verifySignedObject decides alone.
+  }
 }
 
 /**
