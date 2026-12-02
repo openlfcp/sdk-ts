@@ -13,8 +13,8 @@ import {
   type ResourceId,
   resourceId,
 } from "@openlfcp/core";
-import { type CborValue, decodeDeterministic, decodeStrict } from "./cbor/index.js";
-import { parseSignedObject, type SignedObject } from "./cose.js";
+import { type CborValue, decodeDeterministic } from "./cbor/index.js";
+import { parseSignedObjectAndPayload, type SignedObject } from "./cose.js";
 import { Fields, invalid } from "./fields.js";
 import { type ActorHave, canonicalFrontierFromCbor } from "./have.js";
 
@@ -249,8 +249,9 @@ function decodePayload<P>(payloadBytes: Uint8Array, from: (value: CborValue) => 
 }
 
 function parseWith<P>(bytes: Uint8Array, from: (value: CborValue) => P): Parsed<P> {
-  const signed = parseSignedObject(bytes); // also applies N7 to the payload
-  return Object.freeze({ signed, payload: from(decodeStrict(signed.payloadBytes)) });
+  // Also applies N7 to the payload, and returns the value that check decoded.
+  const { signed, payload } = parseSignedObjectAndPayload(bytes);
+  return Object.freeze({ signed, payload: from(payload) });
 }
 
 /** Decodes standalone payload bytes; they must be deterministic CBOR (N7). */
