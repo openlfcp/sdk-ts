@@ -285,7 +285,12 @@ function preparingBackend(): Promise<AsyncEd25519Verify | null> {
   return nativeAsyncVerify;
 }
 
-/** Bound on pre-verified answers; the map is cleared when it is full. */
+/**
+ * Bound on pre-verified answers. A single pre-verification drops the oldest
+ * answer when the map is full; a batch clears the map first if it would not
+ * fit and then keeps every one of its answers, however many, so none is
+ * dropped before ordered verification uses it.
+ */
 const PREPARED_LIMIT = 4096;
 /** Pre-verified answers by A ‖ R ‖ S, with the message they were given for. */
 const prepared = new Map<string, { readonly message: Uint8Array; readonly valid: boolean }>();
@@ -347,8 +352,16 @@ export interface Ed25519VerifyInput {
   readonly signature: Uint8Array;
 }
 
-/** Records `verify`'s answer for one input that passes rules 1–3; never throws. */
-async function prepareOne(verify: AsyncEd25519Verify, input: Ed25519VerifyInput): Promise<void> {
+/**
+ * Records `verify`'s answer for one input that passes rules 1–3; never
+ * throws. `evict`: drop the oldest answer when the map is full (single
+ * pre-verifications); a batch makes room before it starts instead.
+ */
+async function prepareOne(
+  verify: AsyncEd25519Verify,
+  input: Ed25519VerifyInput,
+  evict: boolean,
+): Promise<void> {
   try {
     const { publicKey, message, signature } = input;
     if (
@@ -367,7 +380,10 @@ async function prepareOne(verify: AsyncEd25519Verify, input: Ed25519VerifyInput)
     if (known !== undefined && bytesEqual(known.message, message)) return;
     const m = Uint8Array.from(message);
     const valid = (await verify(a, m, sig)) === true;
-    if (prepared.size >= PREPARED_LIMIT) prepared.clear();
+    if (evict && prepared.size >= PREPARED_LIMIT) {
+      const oldest = prepared.keys().next();
+      if (oldest.done !== true) prepared.delete(oldest.value);
+    }
     prepared.set(id, { message: m, valid });
   } catch {
     // e.g. an "unsupported" rejection: nothing recorded, the synchronous path decides.
@@ -393,7 +409,7 @@ export async function prepareEd25519Verify(
   try {
     if (nativeBackend() !== null) return;
     const web = await webBackend();
-    if (web !== null) await prepareOne(web, { publicKey, message, signature });
+    if (web !== null) await prepareOne(web, { publicKey, message, signature }, true);
   } catch {
     // nothing recorded, noble decides.
   }
@@ -415,7 +431,9 @@ export async function prepareEd25519VerifyMany(
   try {
     if (inputs.length === 0) return;
     const verify = await preparingBackend();
-    if (verify !== null) await Promise.all(inputs.map((input) => prepareOne(verify, input)));
+    if (verify === null) return;
+    if (prepared.size + inputs.length > PREPARED_LIMIT) prepared.clear();
+    await Promise.all(inputs.map((input) => prepareOne(verify, input, false)));
   } catch {
     // nothing more recorded, the synchronous path decides.
   }

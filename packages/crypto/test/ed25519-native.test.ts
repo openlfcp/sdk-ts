@@ -383,6 +383,25 @@ describe("batch pre-verification on Node's thread pool", () => {
     expect(cases.map(([a, m, s]) => verifyEd25519(a, m, s))).toEqual(expected);
   });
 
+  it("keeps every answer of a batch larger than the cache bound for ordered verification", async () => {
+    const native = vi.fn(() => true);
+    setNativeEd25519ForTesting(native);
+    const pool = vi.fn<AsyncEd25519Verify>(async () => false);
+    setNativeEd25519AsyncForTesting(pool);
+    const [a, m, s] = valid();
+    // 4,097 distinct signatures that pass rules 1–3 (only the low bytes of S change).
+    const cases = Array.from({ length: 4097 }, (_, i) => {
+      const sig = Uint8Array.from(s);
+      sig[32] = i & 0xff;
+      sig[33] = i >> 8;
+      return [a, m, sig] as const;
+    });
+    await prepareEd25519VerifyMany(inputs(cases));
+    expect(pool).toHaveBeenCalledTimes(4097);
+    expect(cases.every(([pk, msg, sig]) => !verifyEd25519(pk, msg, sig))).toBe(true);
+    expect(native).not.toHaveBeenCalled();
+  });
+
   it("uses WebCrypto in parallel where there is no sync native backend", async () => {
     setNativeEd25519ForTesting(null);
     const web = vi.fn<AsyncEd25519Verify>(async () => false);
