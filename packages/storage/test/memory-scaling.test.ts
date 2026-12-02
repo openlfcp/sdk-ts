@@ -107,4 +107,30 @@ describe("InMemoryLfcpStorage scaling", () => {
     // the stored max is still unit 1's (the rolled-back unit 2 is gone from the index)
     await expect(storage.actorSequences.reserveNext(resource, actor)).rejects.toThrow(/\(1\)/);
   });
+
+  it("a commit after a rolled-back batch applies cleanly", async () => {
+    const storage = new InMemoryLfcpStorage();
+    await expect(
+      storage.commit([
+        { op: "put-data-unit", unit: row(1), status: "seen" },
+        { op: "put-data-unit", unit: { ...row(1), bytes: Uint8Array.of(9) }, status: "seen" },
+      ]),
+    ).rejects.toMatchObject({ code: "INVALID_STRUCTURE" });
+    await storage.commit([
+      { op: "put-data-unit", unit: row(1), status: "seen" },
+      { op: "set-accepted", unitId: row(1).unitId, accepted: true },
+    ]);
+    expect((await storage.dataUnits.get(row(1).unitId))?.accepted).toBe(true);
+    expect(await storage.dataUnits.at(resource, actor, actorSequence(1n))).toHaveLength(1);
+  });
+
+  it("recordSeen dedups across a commit boundary", async () => {
+    const storage = new InMemoryLfcpStorage();
+    await storage.dataUnits.recordSeen(row(1));
+    await storage.commit([{ op: "put-data-unit", unit: row(2), status: "seen" }]);
+    await storage.dataUnits.recordSeen(row(2));
+    await storage.dataUnits.recordSeen(row(1));
+    expect(await storage.dataUnits.at(resource, actor, actorSequence(1n))).toHaveLength(1);
+    expect(await storage.dataUnits.at(resource, actor, actorSequence(2n))).toHaveLength(1);
+  });
 });
