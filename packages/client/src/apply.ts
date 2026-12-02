@@ -530,7 +530,6 @@ export class DataUnitApplier {
     await prepareDataUnits(
       view,
       units.flatMap(({ parsed }) => (parsed === undefined ? [] : [parsed])),
-      this.#options,
     );
     for (const [index, { bytes, parsed }] of units.entries()) {
       const v = await this.#verify(view, bytes, parsed);

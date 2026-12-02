@@ -373,20 +373,21 @@ function actorOf(
 
 /**
  * Pre-verifies, in parallel, the signatures of units a receive step holds
- * together (one DATA_BATCH), each against the actor `view` gives it. The
- * checks that follow (checkDataUnit, receiveDataUnit) still run unit by
- * unit, in order, and give the same answers; they only use these. Never
- * throws; a unit that does not resolve is left to its own check.
+ * together (one DATA_BATCH), each against the actor the chain of `view`
+ * describes. The checks that follow (checkDataUnit, receiveDataUnit) still
+ * run unit by unit, in order, and give the same answers; they only use
+ * these. A caller's resolvePrincipal is never called here, so it sees the
+ * same calls as without this step. Never throws; a unit whose actor the
+ * chain does not describe is left to its own check.
  */
 export async function prepareDataUnits(
   view: ControlView,
   units: readonly Parsed<DataUnitPayload>[],
-  options: DataUnitCheckOptions = {},
 ): Promise<void> {
   try {
     const objects = [];
     for (const parsed of units) {
-      const signer = actorOf(view, parsed.payload, options);
+      const signer = actorOf(view, parsed.payload, {});
       if (signer !== undefined) objects.push({ object: parsed.signed, signer });
     }
     await prepareSignedObjects(objects);

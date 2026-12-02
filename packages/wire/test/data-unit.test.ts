@@ -31,6 +31,7 @@ import {
   InMemorySeenUnits,
   objectId,
   parseDataUnit,
+  prepareDataUnits,
   principalDescriptorFromKeys,
   type ReceivedDataUnit,
   receiveDataUnit,
@@ -636,5 +637,30 @@ describe("receiveDataUnit: a unit parsed by the caller (E-030p)", () => {
       }
       expect(got).toEqual(want);
     }
+  });
+});
+
+describe("prepareDataUnits: pre-verification leaves the ordered checks alone (E-030p2)", () => {
+  it("never calls resolvePrincipal, so a resolved actor's bad signature is still INVALID_SIGNATURE", async () => {
+    const stranger: Signer = (() => {
+      const key = importSigningKey(seq32(77));
+      return { key, descriptor: principalDescriptorFromKeys(key, importAgreementKey(seq32(78))) };
+    })();
+    const bytes = Uint8Array.from(unit({ by: stranger }).bytes);
+    bytes[bytes.length - 70] = (bytes[bytes.length - 70] as number) ^ 1; // inside the ciphertext
+    let calls = 0;
+    const resolvePrincipal = () => (++calls === 1 ? stranger.descriptor : undefined);
+    const parsed = parseDataUnit(bytes);
+    await prepareDataUnits(BEFORE_ROTATION, [parsed, parseDataUnit(unit().bytes)]);
+    expect(calls).toBe(0);
+    const r = await receiveDataUnit(BEFORE_ROTATION, bytes, {
+      seen: new InMemorySeenUnits(),
+      dek: deks,
+      profile: OPAQUE,
+      parsed,
+      resolvePrincipal,
+    });
+    expect(kindOf(r)).toBe("rejected:INVALID_SIGNATURE");
+    expect(calls).toBe(1);
   });
 });
