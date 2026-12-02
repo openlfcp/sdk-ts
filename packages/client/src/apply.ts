@@ -29,8 +29,10 @@ import {
   type DataProfileCodec,
   type DataUnitCheckOptions,
   type DataUnitEquivocation,
+  type DataUnitPayload,
   type DataUnitQuarantined,
   dataUnitAad,
+  type Parsed,
   parseDataUnit,
   type ReceivedDataUnit,
   receiveDataUnit,
@@ -38,7 +40,7 @@ import {
 import { decodeDeterministic } from "@openlfcp/wire/cbor";
 import { EngineGuard, isEngineTrap, unitItem } from "./engine-guard.js";
 import { ReceiveBatchStorage } from "./receive-batch.js";
-import { dataUnitRow, StoredSeenUnits } from "./storage.js";
+import { dataUnitRow, dataUnitRowOf, StoredSeenUnits } from "./storage.js";
 
 /**
  * Applying received Data Units to the Resource's Data Profile (LFCP-033).
@@ -334,6 +336,13 @@ const HELD =
 const CRASHED =
   "this unit crashed the profile engine twice, applied alone; it is not applied again on this device (local only)";
 
+/** A unit of a received run: its bytes, its place, and its parse when the bytes parse. */
+type Unit = {
+  readonly index: number;
+  readonly bytes: Uint8Array;
+  readonly parsed: Parsed<DataUnitPayload> | undefined;
+};
+
 /** An accepted unit, with the control_ref its bytes name. */
 type Accepted = Extract<ReceivedDataUnit<unknown>, { kind: "accepted" }> & {
   readonly controlHead?: ControlRecordId;
@@ -390,10 +399,13 @@ export class DataUnitApplier {
     await this.#write(writes);
   }
 
-  /** The unit's ID from its bytes, or undefined when they do not parse (reported by the LFCP checks). */
-  #idOf(bytes: Uint8Array): DataUnitId | undefined {
+  /**
+   * The unit parsed once for the whole receive path, or undefined when its
+   * bytes do not parse (the LFCP checks report that, parsing them again).
+   */
+  #parse(bytes: Uint8Array): Parsed<DataUnitPayload> | undefined {
     try {
-      return parseDataUnit(bytes).signed.id as unknown as DataUnitId;
+      return parseDataUnit(bytes);
     } catch {
       return undefined;
     }
@@ -419,7 +431,7 @@ export class DataUnitApplier {
    * a Data Unit: received content is applied, not re-sent as local work.
    */
   receive(view: ControlView, bytes: Uint8Array): Promise<ApplyOutcome> {
-    return this.#storage.batch(() => this.#receive(view, bytes));
+    return this.#storage.batch(() => this.#receive(view, bytes, this.#parse(bytes)));
   }
 
   /**
@@ -436,14 +448,18 @@ export class DataUnitApplier {
     return this.#storage.batch(call);
   }
 
-  async #receive(view: ControlView, bytes: Uint8Array): Promise<ApplyOutcome> {
+  async #receive(
+    view: ControlView,
+    bytes: Uint8Array,
+    parsed: Parsed<DataUnitPayload> | undefined,
+  ): Promise<ApplyOutcome> {
     const R = view.state.resourceId;
     await this.#recover(R);
-    const id = this.#idOf(bytes);
+    const id = parsed?.signed.id as unknown as DataUnitId | undefined;
     if (id !== undefined && this.#guard.suspicion(R, unitItem(id)) === 2)
       return this.#crashOutcome(id);
     return this.#guard.run(R, id === undefined ? [] : [unitItem(id)], async () => {
-      const v = await this.#verify(view, bytes);
+      const v = await this.#verify(view, bytes, parsed);
       if ("outcome" in v) return v.outcome;
       return v.r.kind === "accepted"
         ? this.#apply(view, v.handler, v.r)
@@ -476,34 +492,29 @@ export class DataUnitApplier {
     // Units that crashed the engine before go alone (receive), after the batch.
     const R = view.state.resourceId;
     await this.#recover(R);
-    const batch: { index: number; bytes: Uint8Array }[] = [];
-    const alone: { index: number; bytes: Uint8Array }[] = [];
+    const batch: Unit[] = [];
+    const alone: Unit[] = [];
     for (const [index, bytes] of units.entries()) {
-      const id = this.#idOf(bytes);
+      const parsed = this.#parse(bytes);
+      const id = parsed?.signed.id as unknown as DataUnitId | undefined;
       if (id !== undefined && this.#guard.suspicion(R, unitItem(id)) > 0)
-        alone.push({ index, bytes });
-      else batch.push({ index, bytes });
+        alone.push({ index, bytes, parsed });
+      else batch.push({ index, bytes, parsed });
     }
-    const items = batch.flatMap(({ bytes }) => {
-      const id = this.#idOf(bytes);
-      return id === undefined ? [] : [unitItem(id)];
-    });
-    const done = await this.#guard.run(R, items, () =>
-      this.#receiveBatch(
-        view,
-        handler,
-        batch.map((b) => b.bytes),
-      ),
+    const items = batch.flatMap(({ parsed }) =>
+      parsed === undefined ? [] : [unitItem(parsed.signed.id as unknown as DataUnitId)],
     );
+    const done = await this.#guard.run(R, items, () => this.#receiveBatch(view, handler, batch));
     for (const [k, { index }] of batch.entries()) outcomes[index] = done[k] as ApplyOutcome;
-    for (const { index, bytes } of alone) outcomes[index] = await this.receive(view, bytes);
+    for (const { index, bytes, parsed } of alone)
+      outcomes[index] = await this.#storage.batch(() => this.#receive(view, bytes, parsed));
     return outcomes;
   }
 
   async #receiveBatch(
     view: ControlView,
     handler: DataProfileHandler<unknown>,
-    units: readonly Uint8Array[],
+    units: readonly Unit[],
   ): Promise<ApplyOutcome[]> {
     const outcomes: ApplyOutcome[] = [];
     let staged: { index: number; r: Accepted }[] = [];
@@ -513,8 +524,8 @@ export class DataUnitApplier {
       for (const [index, outcome] of await this.#applyStaged(view, handler, batch))
         outcomes[index] = outcome;
     };
-    for (const [index, bytes] of units.entries()) {
-      const v = await this.#verify(view, bytes);
+    for (const [index, { bytes, parsed }] of units.entries()) {
+      const v = await this.#verify(view, bytes, parsed);
       if ("outcome" in v) outcomes[index] = v.outcome;
       else if (v.r.kind === "accepted") staged.push({ index, r: v.r });
       else {
@@ -530,18 +541,17 @@ export class DataUnitApplier {
   async #verify(
     view: ControlView,
     bytes: Uint8Array,
+    parsed: Parsed<DataUnitPayload> | undefined,
   ): Promise<
     | { readonly outcome: ApplyOutcome }
     | { readonly handler: DataProfileHandler<unknown>; readonly r: ReceivedDataUnit<unknown> }
   > {
     const dataProfile = view.state.dataProfile;
     let row: DataUnitRow | undefined;
-    try {
-      row = dataUnitRow(bytes);
+    if (parsed !== undefined) {
+      row = dataUnitRowOf(parsed);
       this.#seen.expect(row);
-    } catch {
-      row = undefined; // receiveDataUnit reports it as MALFORMED_MESSAGE
-    }
+    } // else receiveDataUnit reports it as MALFORMED_MESSAGE
     const handler = this.#handlers.get(dataProfile);
     if (handler === undefined)
       return { outcome: await this.#unsupported(view, bytes, dataProfile) };
@@ -554,6 +564,7 @@ export class DataUnitApplier {
       ...this.#options,
       seen: this.#seen,
       profile: codec,
+      ...(parsed === undefined ? {} : { parsed }),
     });
     // A decode that trapped the engine is not this unit's local failure.
     if (r.kind === "local-failure" && isEngineTrap(r.error)) throw r.error;

@@ -23,6 +23,8 @@ import {
 } from "@openlfcp/storage";
 import {
   type ChainResult,
+  type DataUnitPayload,
+  type Parsed,
   parseControlRecord,
   parseDataUnit,
   type SeenRecord,
@@ -46,7 +48,11 @@ import {
 
 /** A Data Unit's storage row: its exact bytes and header indexes. Throws for bytes that do not parse. */
 export function dataUnitRow(bytes: Uint8Array): DataUnitRow {
-  const parsed = parseDataUnit(bytes);
+  return dataUnitRowOf(parseDataUnit(bytes));
+}
+
+/** dataUnitRow of a unit already parsed. */
+export function dataUnitRowOf(parsed: Parsed<DataUnitPayload>): DataUnitRow {
   const p = parsed.payload;
   return {
     unitId: parsed.signed.id as unknown as DataUnitId,
