@@ -422,6 +422,28 @@ describe("batch pre-verification on Node's thread pool", () => {
     expect(native).not.toHaveBeenCalled();
   });
 
+  it("keeps a full batch's answers when a run with a signature failing rules 1–3 is prepared again", async () => {
+    const native = vi.fn(() => true);
+    setNativeEd25519ForTesting(native);
+    const pool = vi.fn<AsyncEd25519Verify>(async () => false);
+    setNativeEd25519AsyncForTesting(pool);
+    const [a, m, s] = valid();
+    const cases = Array.from({ length: 4097 }, (_, i) => {
+      const sig = Uint8Array.from(s);
+      sig[32] = i & 0xff;
+      sig[33] = i >> 8;
+      return [a, m, sig] as const;
+    });
+    const highS = [a, m, fromHex(toHex(s).slice(0, 64) + L_LE)] as const; // fails rule 1
+    await prepareEd25519VerifyMany(inputs([cases[0]!, highS, ...cases.slice(1)]));
+    // The first uncovered run holds the rejected signature: it must evict nothing.
+    await prepareEd25519VerifyMany(inputs([cases[0]!, highS]));
+    expect(pool).toHaveBeenCalledTimes(4097);
+    expect(verifyEd25519(...highS)).toBe(false);
+    expect(cases.every(([pk, msg, sig]) => !verifyEd25519(pk, msg, sig))).toBe(true);
+    expect(native).not.toHaveBeenCalled();
+  });
+
   it("checks a repeated signature once and answers every repeat from it", async () => {
     const native = vi.fn(() => true);
     setNativeEd25519ForTesting(native);

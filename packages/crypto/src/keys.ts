@@ -359,6 +359,17 @@ export interface Ed25519VerifyInput {
   readonly signature: Uint8Array;
 }
 
+/** Whether A and the signature have the right type and length and pass rules 1–3. */
+function preparable(publicKey: unknown, signature: unknown): boolean {
+  return (
+    publicKey instanceof Uint8Array &&
+    signature instanceof Uint8Array &&
+    publicKey.length === KEY_LENGTH &&
+    signature.length === 2 * KEY_LENGTH &&
+    passesRules1to3(publicKey, signature)
+  );
+}
+
 /**
  * Records `verify`'s answer for one input that passes rules 1–3; never
  * throws. `evict`: drop the oldest answer when the map is full (single
@@ -372,15 +383,7 @@ async function prepareOne(
 ): Promise<void> {
   try {
     const { publicKey, message, signature } = input;
-    if (
-      !(publicKey instanceof Uint8Array) ||
-      !(message instanceof Uint8Array) ||
-      !(signature instanceof Uint8Array) ||
-      publicKey.length !== KEY_LENGTH ||
-      signature.length !== 2 * KEY_LENGTH ||
-      !passesRules1to3(publicKey, signature)
-    )
-      return;
+    if (!(message instanceof Uint8Array) || !preparable(publicKey, signature)) return;
     const a = Uint8Array.from(publicKey);
     const sig = Uint8Array.from(signature);
     const id = preparedId(a, sig);
@@ -445,9 +448,10 @@ export async function prepareEd25519VerifyMany(
     const verify = await preparingBackend();
     if (verify === null) return;
     // How often each signature occurs here: one answer serves every occurrence.
+    // One that fails rules 1–3 gets no answer, so it takes no room either.
     const occurrences = new Map<string, number>();
     const ids = inputs.map(({ publicKey, signature }) => {
-      if (!(publicKey instanceof Uint8Array) || !(signature instanceof Uint8Array)) return "";
+      if (!preparable(publicKey, signature)) return "";
       const id = preparedId(publicKey, signature);
       occurrences.set(id, (occurrences.get(id) ?? 0) + 1);
       return id;
