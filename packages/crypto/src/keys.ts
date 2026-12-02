@@ -5,6 +5,7 @@ import { bytesEqual, fromHex, LfcpError } from "@openlfcp/core";
 import {
   type AsyncEd25519Verify,
   detectNativeEd25519,
+  detectNativeEd25519Async,
   detectWebCryptoEd25519,
   type NativeEd25519Verify,
 } from "./ed25519-native.js";
@@ -271,9 +272,22 @@ function webBackend(): Promise<AsyncEd25519Verify | null> {
   return webVerify;
 }
 
+/** The native backend on Node's thread pool: undefined until detection starts. */
+let nativeAsyncVerify: Promise<AsyncEd25519Verify | null> | undefined;
+
+/**
+ * The backend that pre-verifies: the thread-pool one where there is a
+ * synchronous native backend, WebCrypto where there is none.
+ */
+function preparingBackend(): Promise<AsyncEd25519Verify | null> {
+  if (nativeBackend() === null) return webBackend();
+  nativeAsyncVerify ??= detectNativeEd25519Async();
+  return nativeAsyncVerify;
+}
+
 /** Bound on pre-verified answers; the map is cleared when it is full. */
 const PREPARED_LIMIT = 4096;
-/** WebCrypto answers by A ‖ R ‖ S, with the message they were given for. */
+/** Pre-verified answers by A ‖ R ‖ S, with the message they were given for. */
 const prepared = new Map<string, { readonly message: Uint8Array; readonly valid: boolean }>();
 const preparedId = (publicKey: Uint8Array, signature: Uint8Array) =>
   String.fromCharCode(...publicKey, ...signature);
@@ -284,6 +298,19 @@ const preparedId = (publicKey: Uint8Array, signature: Uint8Array) =>
  */
 export function setNativeEd25519ForTesting(verify: NativeEd25519Verify | null | undefined): void {
   nativeVerify = verify;
+  prepared.clear();
+}
+
+/**
+ * Test hook (not exported from the package index): replaces the native
+ * backend on the thread pool. null disables it; undefined re-runs
+ * detection. Clears the pre-verified answers.
+ */
+export function setNativeEd25519AsyncForTesting(
+  verify: AsyncEd25519Verify | null | undefined,
+): void {
+  nativeAsyncVerify = verify === undefined ? undefined : Promise.resolve(verify);
+  prepared.clear();
 }
 
 /**
@@ -313,6 +340,40 @@ export async function detectEd25519Backend(): Promise<"native" | "webcrypto" | "
   return ed25519Backend();
 }
 
+/** A signature to pre-verify: the inputs of `verifyEd25519`. */
+export interface Ed25519VerifyInput {
+  readonly publicKey: Uint8Array;
+  readonly message: Uint8Array;
+  readonly signature: Uint8Array;
+}
+
+/** Records `verify`'s answer for one input that passes rules 1–3; never throws. */
+async function prepareOne(verify: AsyncEd25519Verify, input: Ed25519VerifyInput): Promise<void> {
+  try {
+    const { publicKey, message, signature } = input;
+    if (
+      !(publicKey instanceof Uint8Array) ||
+      !(message instanceof Uint8Array) ||
+      !(signature instanceof Uint8Array) ||
+      publicKey.length !== KEY_LENGTH ||
+      signature.length !== 2 * KEY_LENGTH ||
+      !passesRules1to3(publicKey, signature)
+    )
+      return;
+    const a = Uint8Array.from(publicKey);
+    const sig = Uint8Array.from(signature);
+    const id = preparedId(a, sig);
+    const known = prepared.get(id);
+    if (known !== undefined && bytesEqual(known.message, message)) return;
+    const m = Uint8Array.from(message);
+    const valid = (await verify(a, m, sig)) === true;
+    if (prepared.size >= PREPARED_LIMIT) prepared.clear();
+    prepared.set(id, { message: m, valid });
+  } catch {
+    // e.g. an "unsupported" rejection: nothing recorded, the synchronous path decides.
+  }
+}
+
 /**
  * Pre-verifies a signature with WebCrypto's Ed25519, for runtimes without a
  * synchronous native backend (browsers, mobile WebViews). WebCrypto is
@@ -330,26 +391,33 @@ export async function prepareEd25519Verify(
   signature: Uint8Array,
 ): Promise<void> {
   try {
-    if (
-      !(publicKey instanceof Uint8Array) ||
-      !(message instanceof Uint8Array) ||
-      !(signature instanceof Uint8Array) ||
-      publicKey.length !== KEY_LENGTH ||
-      signature.length !== 2 * KEY_LENGTH ||
-      nativeBackend() !== null ||
-      !passesRules1to3(publicKey, signature)
-    )
-      return;
+    if (nativeBackend() !== null) return;
     const web = await webBackend();
-    if (web === null) return;
-    const a = Uint8Array.from(publicKey);
-    const m = Uint8Array.from(message);
-    const sig = Uint8Array.from(signature);
-    const valid = (await web(a, m, sig)) === true;
-    if (prepared.size >= PREPARED_LIMIT) prepared.clear();
-    prepared.set(preparedId(a, sig), { message: m, valid });
+    if (web !== null) await prepareOne(web, { publicKey, message, signature });
   } catch {
-    // e.g. an "unsupported" rejection: nothing recorded, noble decides.
+    // nothing recorded, noble decides.
+  }
+}
+
+/**
+ * Pre-verifies many signatures in parallel, for a receive step that holds
+ * a whole batch (a DATA_BATCH): on Node's crypto thread pool where there
+ * is a synchronous native backend, with WebCrypto where there is none.
+ * Each answer is used once by the synchronous `verifyEd25519` for those
+ * exact bytes, so the callers keep verifying in their own order and every
+ * answer, including the first invalid signature, is the same as without
+ * this call. Never throws; whatever it cannot pre-verify is left to the
+ * synchronous path.
+ */
+export async function prepareEd25519VerifyMany(
+  inputs: readonly Ed25519VerifyInput[],
+): Promise<void> {
+  try {
+    if (inputs.length === 0) return;
+    const verify = await preparingBackend();
+    if (verify !== null) await Promise.all(inputs.map((input) => prepareOne(verify, input)));
+  } catch {
+    // nothing more recorded, the synchronous path decides.
   }
 }
 
@@ -367,8 +435,9 @@ export async function prepareEd25519Verify(
  * Where the platform has a native Ed25519 that passes the known-answer
  * probes of ed25519-native.ts (Node's crypto), rules 1–3 are checked here
  * on the encodings and rule 4 is delegated to it; if it throws, the noble
- * path decides. Without it, an answer `prepareEd25519Verify` obtained from
- * WebCrypto for these exact bytes is used (once). All paths give the same
+ * path decides. An answer `prepareEd25519Verify` or
+ * `prepareEd25519VerifyMany` obtained (thread pool, WebCrypto) for these
+ * exact bytes is used instead, once. All paths give the same
  * answer for every input.
  */
 export function verifyEd25519(
@@ -386,19 +455,20 @@ export function verifyEd25519(
     )
       return false;
     const native = nativeBackend();
-    if (native !== null) {
-      if (!passesRules1to3(publicKey, signature)) return false;
-      try {
-        return native(publicKey, message, signature) === true;
-      } catch {
-        // e.g. an "unsupported" error from the platform: let noble decide.
-      }
-    } else if (prepared.size > 0) {
+    if (native !== null && !passesRules1to3(publicKey, signature)) return false;
+    if (prepared.size > 0) {
       const id = preparedId(publicKey, signature);
       const answer = prepared.get(id);
       if (answer !== undefined && bytesEqual(answer.message, message)) {
         prepared.delete(id);
         return answer.valid;
+      }
+    }
+    if (native !== null) {
+      try {
+        return native(publicKey, message, signature) === true;
+      } catch {
+        // e.g. an "unsupported" error from the platform: let noble decide.
       }
     }
     return verifyEd25519Noble(publicKey, message, signature);

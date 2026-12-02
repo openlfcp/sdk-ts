@@ -23,6 +23,7 @@ export { openDek, type SealedDek, sealDek } from "./hpke.js";
 export { InvitationSecret } from "./invitation.js";
 export {
   AgreementKeyPair,
+  type Ed25519VerifyInput,
   exportSecretKeyBytes,
   generateAgreementKeyPair,
   generateSigningKeyPair,
@@ -30,6 +31,7 @@ export {
   importSigningKey,
   isValidEd25519PublicKey,
   prepareEd25519Verify,
+  prepareEd25519VerifyMany,
   SigningKeyPair,
   verifyEd25519,
 } from "./keys.js";
