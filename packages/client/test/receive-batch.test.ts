@@ -141,4 +141,72 @@ describe("ReceiveBatchStorage (E-030l)", () => {
     expect(commits).toHaveLength(1);
     expect((await inner.dataUnits.get(a.unitId))?.status).toBe("held");
   });
+
+  it("reads and refuses exactly as the plain store does, write by write (equivalence)", async () => {
+    const BOB = principalId(id(3));
+    const statuses = ["seen", "held", "merged", "quarantined"] as const;
+    // Units of two actors, with an equivocating twin at some tuples.
+    const units: DataUnitRow[] = [];
+    for (const [k, actor] of [ALICE, BOB].entries())
+      for (let seq = 1n; seq <= 6n; seq++) {
+        const n = units.length + 40 * k;
+        units.push({ ...unit(n, seq), actor });
+        if (seq % 3n === 0n) units.push({ ...unit(n + 20, seq), actor });
+      }
+    const reads = async (s: Pick<LfcpStorage, "dataUnits">) => {
+      const out: unknown[] = [];
+      for (const actor of [ALICE, BOB]) {
+        out.push(await s.dataUnits.range(R, actor, actorSequence(2n), actorSequence(5n)));
+        for (let seq = 1n; seq <= 6n; seq++) {
+          out.push(await s.dataUnits.at(R, actor, actorSequence(seq)));
+          out.push(await s.dataUnits.acceptedAt(R, actor, actorSequence(seq)));
+        }
+      }
+      for (const st of statuses) out.push(await s.dataUnits.withStatus(R, st));
+      for (const u of units) out.push(await s.dataUnits.get(u.unitId));
+      return out;
+    };
+    for (let seed = 1; seed <= 4; seed++) {
+      let x = seed;
+      const next = (n: number) => {
+        x = (x * 1103515245 + 12345) % 2 ** 31;
+        return (x >>> 12) % n;
+      };
+      const plain = new InMemoryLfcpStorage();
+      const { inner, batch } = recorded();
+      const seen: DataUnitRow[] = [];
+      const step = async (s: Pick<LfcpStorage, "dataUnits" | "commit">, op: number[]) => {
+        const [kind = 0, a = 0, b = 0] = op;
+        const known = seen[a % Math.max(1, seen.length)];
+        if (kind < 4 || known === undefined)
+          return s.dataUnits.recordSeen(units[a % units.length] as DataUnitRow);
+        const writes: StorageWrite[] = [
+          kind < 7
+            ? { op: "set-accepted", unitId: known.unitId, accepted: b % 2 === 0 }
+            : {
+                op: "set-data-unit-status",
+                unitId: known.unitId,
+                status: statuses[b % statuses.length] as (typeof statuses)[number],
+              },
+        ];
+        // Now and then a commit whose last write is refused: none of it may stay.
+        if (kind === 9)
+          writes.push({ op: "set-accepted", unitId: unit(99, 1n).unitId, accepted: true });
+        return s.commit(writes);
+      };
+      await batch.batch(async () => {
+        for (let i = 0; i < 80; i++) {
+          const op = [next(10), next(64), next(8)];
+          const want = await step(plain, op).catch((e: unknown) => String(e));
+          const got = await step(batch, op).catch((e: unknown) => String(e));
+          expect(got).toEqual(want);
+          const u = units[(op[1] ?? 0) % units.length] as DataUnitRow;
+          if (!seen.includes(u) && (await plain.dataUnits.get(u.unitId)) !== undefined)
+            seen.push(u);
+          expect(await reads(batch)).toEqual(await reads(plain));
+        }
+      });
+      expect(await reads(inner)).toEqual(await reads(plain));
+    }
+  }, 30_000);
 });

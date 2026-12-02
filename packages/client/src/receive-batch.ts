@@ -42,8 +42,24 @@ const rowOf = (u: DataUnitRow): DataUnitRow => ({
   bytes: u.bytes,
 });
 
+const actorKey = (resource: Uint8Array, actor: Uint8Array): string =>
+  `${toHex(resource)}:${toHex(actor)}`;
 const tuple = (resource: Uint8Array, actor: Uint8Array, seq: bigint): string =>
-  `${toHex(resource)}:${toHex(actor)}:${seq}`;
+  `${actorKey(resource, actor)}:${seq}`;
+
+const addTo = (index: Map<string, Set<string>>, key: string, id: string): void => {
+  let ids = index.get(key);
+  if (ids === undefined) {
+    ids = new Set();
+    index.set(key, ids);
+  }
+  ids.add(id);
+};
+const removeFrom = (index: Map<string, Set<string>>, key: string, id: string): void => {
+  const ids = index.get(key);
+  ids?.delete(id);
+  if (ids?.size === 0) index.delete(key);
+};
 
 /** The Data Unit writes a receive batch defers: the rest go to storage as they come. */
 const DEFERRED = new Set<StorageWrite["op"]>([
@@ -77,6 +93,10 @@ export class ReceiveBatchStorage implements Inner {
   #rows = new Map<string, StoredDataUnit>();
   /** The held rows' IDs by (resource, actor, seq). */
   #byTuple = new Map<string, Set<string>>();
+  /** The held rows' IDs by (resource, actor): range reads merge only these. */
+  #byActor = new Map<string, Set<string>>();
+  /** While a commit is held: each row it changed, with its state before (undefined: new). */
+  #undo: Map<string, StoredDataUnit | undefined> | null = null;
   #depth = 0;
 
   constructor(inner: Inner) {
@@ -130,20 +150,42 @@ export class ReceiveBatchStorage implements Inner {
     );
     this.#rows = new Map();
     this.#byTuple = new Map();
+    this.#byActor = new Map();
     const r = await this.#inner.commit(writes);
     if (!r.ok) throw new Error(`unexpected storage precondition failure: ${r.reason}`);
   }
 
   #hold(u: StoredDataUnit): void {
     const id = toHex(u.unitId);
+    if (this.#undo !== null && !this.#undo.has(id)) this.#undo.set(id, this.#rows.get(id));
     this.#rows.set(id, u);
-    const key = tuple(u.resourceId, u.actor, u.actorSeq);
-    let ids = this.#byTuple.get(key);
-    if (ids === undefined) {
-      ids = new Set();
-      this.#byTuple.set(key, ids);
+    addTo(this.#byTuple, tuple(u.resourceId, u.actor, u.actorSeq), id);
+    addTo(this.#byActor, actorKey(u.resourceId, u.actor), id);
+  }
+
+  /** Puts the rows a refused commit changed back as they were. */
+  #rollback(undo: Map<string, StoredDataUnit | undefined>): void {
+    for (const [id, before] of undo) {
+      if (before !== undefined) {
+        this.#rows.set(id, before); // same unit, so the same tuple: the indexes stand
+        continue;
+      }
+      const u = this.#rows.get(id);
+      this.#rows.delete(id);
+      if (u === undefined) continue;
+      removeFrom(this.#byTuple, tuple(u.resourceId, u.actor, u.actorSeq), id);
+      removeFrom(this.#byActor, actorKey(u.resourceId, u.actor), id);
     }
-    ids.add(id);
+  }
+
+  /** The held rows of `ids` (an index entry). */
+  #held(ids: Set<string> | undefined): StoredDataUnit[] {
+    const out: StoredDataUnit[] = [];
+    for (const id of ids ?? []) {
+      const u = this.#rows.get(id);
+      if (u !== undefined) out.push(u);
+    }
+    return out;
   }
 
   async #row(unitId: DataUnitId): Promise<StoredDataUnit | undefined> {
@@ -184,29 +226,33 @@ export class ReceiveBatchStorage implements Inner {
   async commit(writes: readonly StorageWrite[]): Promise<CommitResult> {
     if (this.#depth === 0) return this.#inner.commit(writes);
     if (writes.every((w) => DEFERRED.has(w.op))) {
-      // All or nothing, like a commit: check every write before holding any.
-      const before = new Map(this.#rows);
-      const tuples = new Map([...this.#byTuple].map(([k, v]) => [k, new Set(v)]));
+      // All or nothing, like a commit: a refused write puts back every row the others changed.
+      const undo = new Map<string, StoredDataUnit | undefined>();
+      this.#undo = undo;
       let held = true;
-      for (const w of writes) if (!(await this.#apply(w))) held = false;
+      try {
+        for (const w of writes) if (!(await this.#apply(w))) held = false;
+      } finally {
+        this.#undo = null;
+      }
       if (held) return { ok: true };
-      this.#rows = before;
-      this.#byTuple = tuples;
+      this.#rollback(undo);
     }
     // Not deferrable: what is held goes first, so storage sees the writes in order.
     await this.#flush();
     return this.#inner.commit(writes);
   }
 
-  /** The inner rows with the held ones in their place, plus the held rows `keep` selects. */
+  /** The inner rows with the held ones in their place, plus the held rows `keep` selects of `candidates`. */
   #merge(
     inner: readonly StoredDataUnit[],
+    candidates: Iterable<StoredDataUnit>,
     keep: (u: StoredDataUnit) => boolean,
     order: (a: StoredDataUnit, b: StoredDataUnit) => number,
   ): StoredDataUnit[] {
     if (this.#rows.size === 0) return [...inner];
     const out = inner.filter((u) => !this.#rows.has(toHex(u.unitId)));
-    for (const u of this.#rows.values()) if (keep(u)) out.push(u);
+    for (const u of candidates) if (keep(u)) out.push(u);
     return out.sort(order);
   }
 
@@ -216,6 +262,7 @@ export class ReceiveBatchStorage implements Inner {
     range: async (resource, actor, from, to) =>
       this.#merge(
         await this.#inner.dataUnits.range(resource, actor, from, to),
+        this.#held(this.#byActor.get(actorKey(resource, actor))),
         (u) =>
           bytesEqual(u.resourceId, resource) &&
           bytesEqual(u.actor, actor) &&
@@ -226,6 +273,7 @@ export class ReceiveBatchStorage implements Inner {
     withStatus: async (resource: ResourceId, status: DataUnitStatus) =>
       this.#merge(
         await this.#inner.dataUnits.withStatus(resource, status),
+        this.#rows.values(),
         (u) => bytesEqual(u.resourceId, resource) && u.status === status,
         unitOrder,
       ),
@@ -243,9 +291,11 @@ export class ReceiveBatchStorage implements Inner {
     seq: ActorSequence,
   ): Promise<StoredDataUnit[]> {
     const inner = await this.#inner.dataUnits.at(resource, actor, seq);
-    if (!this.#byTuple.has(tuple(resource, actor, seq))) return inner;
+    const ids = this.#byTuple.get(tuple(resource, actor, seq));
+    if (ids === undefined) return inner;
     return this.#merge(
       inner,
+      this.#held(ids),
       (u) => bytesEqual(u.resourceId, resource) && bytesEqual(u.actor, actor) && u.actorSeq === seq,
       (a, b) => byBytes(a.unitId, b.unitId),
     );
