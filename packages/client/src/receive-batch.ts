@@ -95,6 +95,8 @@ export class ReceiveBatchStorage implements Inner {
   #byTuple = new Map<string, Set<string>>();
   /** The held rows' IDs by (resource, actor): range reads merge only these. */
   #byActor = new Map<string, Set<string>>();
+  /** At least the highest sequence held per (resource, actor): a range above it holds none. */
+  #topSeq = new Map<string, bigint>();
   /** While a commit is held: each row it changed, with its state before (undefined: new). */
   #undo: Map<string, StoredDataUnit | undefined> | null = null;
   #depth = 0;
@@ -151,6 +153,7 @@ export class ReceiveBatchStorage implements Inner {
     this.#rows = new Map();
     this.#byTuple = new Map();
     this.#byActor = new Map();
+    this.#topSeq = new Map();
     const r = await this.#inner.commit(writes);
     if (!r.ok) throw new Error(`unexpected storage precondition failure: ${r.reason}`);
   }
@@ -160,7 +163,9 @@ export class ReceiveBatchStorage implements Inner {
     if (this.#undo !== null && !this.#undo.has(id)) this.#undo.set(id, this.#rows.get(id));
     this.#rows.set(id, u);
     addTo(this.#byTuple, tuple(u.resourceId, u.actor, u.actorSeq), id);
-    addTo(this.#byActor, actorKey(u.resourceId, u.actor), id);
+    const key = actorKey(u.resourceId, u.actor);
+    addTo(this.#byActor, key, id);
+    if (!(u.actorSeq <= (this.#topSeq.get(key) ?? 0n))) this.#topSeq.set(key, u.actorSeq);
   }
 
   /** Puts the rows a refused commit changed back as they were. */
@@ -179,6 +184,25 @@ export class ReceiveBatchStorage implements Inner {
   }
 
   /** The held rows of `ids` (an index entry). */
+  /** The held rows of (resource, actor) that may lie in from..to: by tuple when that is fewer. */
+  #heldIn(
+    resource: ResourceId,
+    actor: PrincipalId,
+    from: ActorSequence,
+    to: ActorSequence,
+  ): StoredDataUnit[] {
+    const key = actorKey(resource, actor);
+    const top = this.#topSeq.get(key) ?? 0n;
+    const last = to < top ? to : top;
+    const all = this.#byActor.get(key);
+    if (all === undefined || from > last) return [];
+    if (last - from >= BigInt(all.size)) return this.#held(all);
+    const ids = new Set<string>();
+    for (let seq = from; seq <= last; seq++)
+      for (const id of this.#byTuple.get(tuple(resource, actor, seq)) ?? []) ids.add(id);
+    return this.#held(ids);
+  }
+
   #held(ids: Set<string> | undefined): StoredDataUnit[] {
     const out: StoredDataUnit[] = [];
     for (const id of ids ?? []) {
@@ -262,7 +286,7 @@ export class ReceiveBatchStorage implements Inner {
     range: async (resource, actor, from, to) =>
       this.#merge(
         await this.#inner.dataUnits.range(resource, actor, from, to),
-        this.#held(this.#byActor.get(actorKey(resource, actor))),
+        this.#heldIn(resource, actor, from, to),
         (u) =>
           bytesEqual(u.resourceId, resource) &&
           bytesEqual(u.actor, actor) &&

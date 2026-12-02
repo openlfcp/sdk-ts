@@ -144,6 +144,7 @@ describe("ReceiveBatchStorage (E-030l)", () => {
 
   it("reads and refuses exactly as the plain store does, write by write (equivalence)", async () => {
     const BOB = principalId(id(3));
+    const MAX = 2n ** 64n - 1n;
     const statuses = ["seen", "held", "merged", "quarantined"] as const;
     // Units of two actors, with an equivocating twin at some tuples.
     const units: DataUnitRow[] = [];
@@ -160,6 +161,7 @@ describe("ReceiveBatchStorage (E-030l)", () => {
         for (let seq = 1n; seq <= 6n; seq++) {
           out.push(await s.dataUnits.at(R, actor, actorSequence(seq)));
           out.push(await s.dataUnits.acceptedAt(R, actor, actorSequence(seq)));
+          out.push(await s.dataUnits.range(R, actor, actorSequence(seq), actorSequence(MAX)));
         }
       }
       for (const st of statuses) out.push(await s.dataUnits.withStatus(R, st));
