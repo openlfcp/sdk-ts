@@ -436,6 +436,26 @@ export class DataUnitApplier {
   }
 
   /**
+   * Pre-verifies, in parallel off the main thread, the signatures of units
+   * that receive, receiveBatch or acceptCovered are about to check in
+   * order; those checks use the answers and give the same outcomes. Never
+   * throws; changes no state.
+   */
+  async prepare(view: ControlView, units: readonly Uint8Array[]): Promise<void> {
+    await this.#prepare(
+      view,
+      units.map((bytes) => this.#parse(bytes)),
+    );
+  }
+
+  #prepare(view: ControlView, parsed: readonly (Parsed<DataUnitPayload> | undefined)[]) {
+    return prepareDataUnits(
+      view,
+      parsed.filter((p) => p !== undefined),
+    );
+  }
+
+  /**
    * Runs `call` as one receive batch: the seen, accepted and status writes
    * of every unit it receives (receive, receiveBatch, acceptCovered) are
    * committed together, in one storage transaction, when it returns. Until
@@ -486,8 +506,13 @@ export class DataUnitApplier {
   async #receiveRun(view: ControlView, units: readonly Uint8Array[]): Promise<ApplyOutcome[]> {
     const handler = this.#handlers.get(view.state.dataProfile);
     const outcomes: ApplyOutcome[] = [];
+    const all = units.map((bytes) => this.#parse(bytes));
+    // The signatures are checked in parallel off the main thread first; the
+    // checks below still run in order and use those answers.
+    await this.#prepare(view, all);
     if (handler?.applyBatch === undefined) {
-      for (const bytes of units) outcomes.push(await this.receive(view, bytes));
+      for (const [index, bytes] of units.entries())
+        outcomes.push(await this.#storage.batch(() => this.#receive(view, bytes, all[index])));
       return outcomes;
     }
     // Units that crashed the engine before go alone (receive), after the batch.
@@ -496,7 +521,7 @@ export class DataUnitApplier {
     const batch: Unit[] = [];
     const alone: Unit[] = [];
     for (const [index, bytes] of units.entries()) {
-      const parsed = this.#parse(bytes);
+      const parsed = all[index];
       const id = parsed?.signed.id as unknown as DataUnitId | undefined;
       if (id !== undefined && this.#guard.suspicion(R, unitItem(id)) > 0)
         alone.push({ index, bytes, parsed });
@@ -525,12 +550,6 @@ export class DataUnitApplier {
       for (const [index, outcome] of await this.#applyStaged(view, handler, batch))
         outcomes[index] = outcome;
     };
-    // The signatures are checked in parallel off the main thread first; the
-    // checks below still run in order and use those answers.
-    await prepareDataUnits(
-      view,
-      units.flatMap(({ parsed }) => (parsed === undefined ? [] : [parsed])),
-    );
     for (const [index, { bytes, parsed }] of units.entries()) {
       const v = await this.#verify(view, bytes, parsed);
       if ("outcome" in v) outcomes[index] = v.outcome;

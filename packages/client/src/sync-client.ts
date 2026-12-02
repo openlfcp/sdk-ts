@@ -2544,16 +2544,23 @@ export class SyncClient {
     // One storage transaction for the whole DATA_BATCH (E-030l): nothing below
     // reports or advertises its units before it is durable.
     await ctx.binding.applier.transaction(async () => {
-      for (const bytes of units) {
-        let covered = false;
+      const covered = units.map((bytes) => {
         try {
           const p = parseDataUnit(bytes).payload;
           ctx.received = addSequence(ctx.received, p.actor, p.actorSeq);
-          covered = hasSequence(ctx.covered, p.actor, p.actorSeq);
+          return hasSequence(ctx.covered, p.actor, p.actorSeq);
         } catch {
-          // malformed: the applier reports it
+          return false; // malformed: the applier reports it
         }
-        if (!covered) {
+      });
+      // Covered units are checked one by one (acceptCovered): their
+      // signatures are pre-verified together, as receiveBatch does its own.
+      await ctx.binding.applier.prepare(
+        view,
+        units.filter((_, i) => covered[i]),
+      );
+      for (const [i, bytes] of units.entries()) {
+        if (!covered[i]) {
           run.push(bytes);
           continue;
         }

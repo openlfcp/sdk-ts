@@ -22,7 +22,7 @@ import {
   signControlRecord,
   validateControlChain,
 } from "@openlfcp/wire";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createDataUnit, type DataProfileHandler, DataUnitApplier } from "../src/index.js";
 
 // The profile-agnostic applier with an opaque text profile. The Shared
@@ -391,6 +391,35 @@ describe("DataUnitApplier.receiveBatch", () => {
     expect(alone.map((o) => o.kind)).toEqual(batched.map((o) => o.kind));
     expect(batched[1]).toEqual(alone[1]);
     expect(batched[1]).toMatchObject({ wireCode: "INVALID_SIGNATURE" });
+  });
+
+  it("queues the signature checks on the thread pool in every receive path", async () => {
+    const host = "process"; // not named directly: the packages run outside Node too
+    const getBuiltin = (globalThis as Record<string, unknown>)[host] as {
+      getBuiltinModule: (id: string) => { verify: (...args: unknown[]) => unknown };
+    };
+    const nodeCrypto = getBuiltin.getBuiltinModule("node:crypto");
+    const u = (await units("a", "b")).map((x) => x.bytes);
+    await applier(batchHandler({ calls: 0, merged: [] })).receiveBatch(VIEW, u); // detection
+    const spy = vi.spyOn(nodeCrypto, "verify");
+    const count = async (run: () => Promise<unknown>) => {
+      spy.mockClear();
+      await run();
+      const pool = spy.mock.calls.filter((c) => typeof c[4] === "function").length;
+      return { pool, sync: spy.mock.calls.length - pool };
+    };
+    const want = { pool: 2, sync: 0 };
+    expect(
+      await count(() => applier(batchHandler({ calls: 0, merged: [] })).receiveBatch(VIEW, u)),
+    ).toEqual(want);
+    expect(await count(() => applier(textHandler([])).receiveBatch(VIEW, u))).toEqual(want);
+    const covered = applier(textHandler([]));
+    expect(
+      await count(async () => {
+        await covered.prepare(VIEW, u);
+        for (const bytes of u) await covered.acceptCovered(VIEW, bytes);
+      }),
+    ).toEqual(want);
   });
 
   it("falls back to one unit at a time without applyBatch, or when it throws", async () => {
