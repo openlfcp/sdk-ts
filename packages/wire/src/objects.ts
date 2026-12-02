@@ -267,9 +267,19 @@ export const decodeSnapshotPayload = (payloadBytes: Uint8Array): SnapshotPayload
 /** Parses a received Control Record (§13) without verifying its signature. */
 export const parseControlRecord = (bytes: Uint8Array): Parsed<ControlRecordPayload> =>
   parseWith(bytes, controlRecordPayloadFromCbor);
+/** The results of parseDataUnit: receiveDataUnit takes one in place of parsing again. */
+const PARSED_DATA_UNITS = new WeakSet<Parsed<DataUnitPayload>>();
+
 /** Parses a received Data Unit (§26) without verifying its signature. */
-export const parseDataUnit = (bytes: Uint8Array): Parsed<DataUnitPayload> =>
-  parseWith(bytes, dataUnitPayloadFromCbor);
+export const parseDataUnit = (bytes: Uint8Array): Parsed<DataUnitPayload> => {
+  const parsed = parseWith(bytes, dataUnitPayloadFromCbor);
+  PARSED_DATA_UNITS.add(parsed);
+  return parsed;
+};
+
+/** True when `parsed` is a result of parseDataUnit (package-internal). */
+export const isParsedDataUnit = (parsed: Parsed<DataUnitPayload>): boolean =>
+  PARSED_DATA_UNITS.has(parsed);
 /** Parses a received Key Package (§25) without verifying its signature. */
 export const parseKeyPackage = (bytes: Uint8Array): Parsed<KeyPackagePayload> =>
   parseWith(bytes, keyPackagePayloadFromCbor);

@@ -27,6 +27,7 @@ import { type ControlView, classifyDataUnit } from "./epoch.js";
 import {
   type DataUnitPayload,
   dataUnitPayloadFromCbor,
+  isParsedDataUnit,
   type Parsed,
   parseDataUnit,
 } from "./objects.js";
@@ -359,13 +360,17 @@ async function verifyUnit(
   bytes: Uint8Array,
   seen: SeenUnits,
   options: DataUnitCheckOptions,
+  given?: Parsed<DataUnitPayload>,
 ): Promise<Verified> {
   let parsed: Parsed<DataUnitPayload>;
-  try {
-    parsed = parseDataUnit(bytes);
-  } catch (e) {
-    return rejected("MALFORMED", "MALFORMED_MESSAGE", e instanceof Error ? e.message : String(e));
-  }
+  if (given !== undefined && isParsedDataUnit(given) && bytesEqual(given.signed.bytes, bytes))
+    parsed = given; // these exact bytes, parsed and checked by parseDataUnit
+  else
+    try {
+      parsed = parseDataUnit(bytes);
+    } catch (e) {
+      return rejected("MALFORMED", "MALFORMED_MESSAGE", e instanceof Error ? e.message : String(e));
+    }
   const p = parsed.payload;
   const actor =
     view.state.principals.get(toHex(p.actor)) ?? options.resolvePrincipal?.(p.actor) ?? undefined;
@@ -519,6 +524,12 @@ export interface ReceiveDataUnitOptions<T> extends DataUnitCheckOptions {
   /** The DEK of a Data Epoch, if this client holds it (from a Key Package, LFCP-024). */
   readonly dek: (epoch: DataEpoch) => ResourceDEK | undefined | Promise<ResourceDEK | undefined>;
   readonly profile: DataProfileCodec<T>;
+  /**
+   * parseDataUnit(bytes), when the caller has parsed the bytes already, so
+   * that they are not parsed again; ignored unless it is a parseDataUnit
+   * result for exactly these bytes. It must not have been modified.
+   */
+  readonly parsed?: Parsed<DataUnitPayload>;
 }
 
 /**
@@ -536,7 +547,7 @@ export async function receiveDataUnit<T>(
       "DATA_PROFILE_MISMATCH",
       `the profile codec is for ${options.profile.dataProfile}, the Resource uses ${view.state.dataProfile}`,
     );
-  const v = await verifyUnit(view, bytes, options.seen, options);
+  const v = await verifyUnit(view, bytes, options.seen, options, options.parsed);
   if (v.kind !== "verified") return v;
   const p = v.parsed.payload;
   const unitId = v.unitId;
