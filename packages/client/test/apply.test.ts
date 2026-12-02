@@ -420,6 +420,15 @@ describe("DataUnitApplier.receiveBatch", () => {
         for (const bytes of u) await covered.acceptCovered(VIEW, bytes);
       }),
     ).toEqual(want);
+    // A mixed DATA_BATCH: one prepare for all; receiveBatch queues nothing more.
+    const mixed = applier(textHandler([]));
+    expect(
+      await count(async () => {
+        await mixed.prepare(VIEW, u);
+        await mixed.acceptCovered(VIEW, u[0] as Uint8Array);
+        await mixed.receiveBatch(VIEW, u.slice(1));
+      }),
+    ).toEqual(want);
   });
 
   it("falls back to one unit at a time without applyBatch, or when it throws", async () => {
