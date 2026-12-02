@@ -1965,7 +1965,10 @@ export class SyncClient {
     // Each queued DATA_BATCH on its own (one transaction and one pre-verify
     // pass each), but the round is judged once, after all of them: a batch
     // that completes the round may leave a unit held for a later queued one.
-    for (const batch of early) await this.#onUnits(ctx, batch, false);
+    // Likewise, Control is refreshed once for the whole drain.
+    let needControl = false;
+    for (const batch of early) if (await this.#onUnits(ctx, batch, true)) needControl = true;
+    if (needControl) this.#refreshControl(ctx);
     await this.#roundCheck(ctx);
   }
 
@@ -2525,11 +2528,16 @@ export class SyncClient {
     return out;
   }
 
+  /**
+   * Applies one DATA_BATCH. `drained`: one of the queued batches a drain
+   * applies; the caller then refreshes Control and judges the round once,
+   * and this returns whether the batch needs a Control refresh.
+   */
   async #onUnits(
     ctx: ResourceContext,
     units: readonly Uint8Array[],
-    roundCheck = true,
-  ): Promise<void> {
+    drained = false,
+  ): Promise<boolean> {
     const view = ctx.view;
     if (
       view === null ||
@@ -2539,7 +2547,7 @@ export class SyncClient {
       ctx.snapshotPending
     ) {
       ctx.early.push(units);
-      return;
+      return false;
     }
     const R = ctx.binding.resourceId;
     let changed = false;
@@ -2600,8 +2608,10 @@ export class SyncClient {
       ctx.binding.checkpointer?.noteChange();
       this.#refreshSection(ctx);
     }
+    if (drained) return needControl;
     if (needControl) this.#refreshControl(ctx);
-    if (roundCheck) await this.#roundCheck(ctx);
+    await this.#roundCheck(ctx);
+    return false;
   }
 
   /** The data round got every unit it asked for: start the next one. */

@@ -738,6 +738,92 @@ describe("SyncClient (LFCP-039a) on a fake server", () => {
     expect(owner.sync.resourceState(chain.R)).toBe("LIVE");
   });
 
+  it("refreshes Control once for queued DATA_BATCHes that each miss a Control dependency (E-030p2 F2)", async () => {
+    const server = new FakeServer();
+    const clock = { t: 0 };
+    const chain = chainFor(210);
+    const owner = client(OWNER, server, clock);
+    await ownerState(owner, chain);
+    const v = chain.view(); // what the client has: Genesis only
+    const remote = new InMemoryLfcpStorage();
+    const base = { view: v, controlHead: v.state.head, actor: OWNER.signer, dek: DEK0 };
+    const u1 = await createQueuedDataUnit(remote, {
+      ...base,
+      profile: TEXT,
+      previousUnitId: null,
+      value: "one",
+    });
+    // BOB's grant is in a record the server never announces, so BOB's units
+    // miss a Control dependency on this client.
+    chain.add({
+      type: "CAPABILITY_GRANT",
+      subject: BOB.signer.descriptor,
+      abilities: [1n, 2n],
+      delegable: [],
+    });
+    const later = chain.view();
+    const bobBase = { view: later, controlHead: later.state.head, actor: BOB.signer, dek: DEK0 };
+    const b1 = await createQueuedDataUnit(new InMemoryLfcpStorage(), {
+      ...bobBase,
+      profile: TEXT,
+      previousUnitId: null,
+      value: "b1",
+    });
+    const b2 = await createQueuedDataUnit(new InMemoryLfcpStorage(), {
+      ...bobBase,
+      profile: TEXT,
+      previousUnitId: null,
+      value: "b2",
+    });
+    const covered = [{ principalId: OWNER.signer.descriptor.principalId, contiguous: 1n }];
+    const snapshot = await createSnapshot({
+      ...base,
+      publisher: OWNER.signer,
+      frontier: covered,
+      profile: TEXT,
+      value: "snap",
+      sequences: new InMemorySnapshotSequenceReservation(),
+    });
+    hostOf(server, chain, [u1.bytes]);
+    const answer = server.onMessage;
+    server.onMessage = (m, sv) => {
+      if (m.type === "RESOURCE_OPEN") {
+        sv.reply(m, "RESOURCE_OPENED", {
+          resourceId: chain.R,
+          heads: [{ seq: v.state.seq, recordId: v.state.head }],
+          haves: covered,
+          snapshot: { snapshotId: snapshot.snapshotId, dataEpoch: 0n, frontier: covered },
+        });
+        return [];
+      }
+      if (m.type === "SNAPSHOT_GET") {
+        // Pushed while the Snapshot is outstanding, so they wait in the queue.
+        sv.push(createMessage("DATA_BATCH", { resourceId: chain.R, objects: [b1.bytes] }));
+        sv.push(createMessage("DATA_BATCH", { resourceId: chain.R, objects: [b2.bytes] }));
+        sv.reply(m, "SNAPSHOT", { resourceId: chain.R, snapshot: snapshot.bytes });
+        return [];
+      }
+      if (m.type === "CONTROL_HAVE") return []; // counted, not answered
+      return answer(m, sv);
+    };
+    const binding = owner.binding(chain.R);
+    owner.sync.open({
+      ...binding,
+      snapshot: { codec: TEXT, load: () => undefined, current: () => "" },
+    } as never);
+    owner.sync.start();
+    await settle(300);
+    await owner.sync.idle();
+    const rejected = owner.events.filter(
+      (e) =>
+        e.type === "unit" &&
+        e.outcome.kind === "rejected" &&
+        e.outcome.wireCode === "MISSING_DEPENDENCY",
+    );
+    expect(rejected).toHaveLength(2);
+    expect(server.of("CONTROL_HAVE")).toHaveLength(1);
+  });
+
   it("fetches missing ranges when the server's Have is ahead while LIVE (§69)", async () => {
     const server = new FakeServer();
     const clock = { t: 0 };
