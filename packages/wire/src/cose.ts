@@ -140,6 +140,17 @@ function malformed(why: string): never {
  * string exactly as received.
  */
 export function parseSignedObject(bytes: Uint8Array): SignedObject {
+  return parseSignedObjectAndPayload(bytes).signed;
+}
+
+/**
+ * parseSignedObject, with the payload value its deterministic check decoded
+ * (package-internal: the parsers of typed payloads decode it only once).
+ */
+export function parseSignedObjectAndPayload(bytes: Uint8Array): {
+  readonly signed: SignedObject;
+  readonly payload: CborValue;
+} {
   if (bytes.length > 0 && (bytes[0] as number) >> 5 === 6)
     malformed("tagged objects are not allowed (§10)");
   const value = decodeDeterministic(bytes);
@@ -160,13 +171,13 @@ export function parseSignedObject(bytes: Uint8Array): SignedObject {
     malformed("unprotected header must be the empty map");
   if (!(payloadBytes instanceof Uint8Array))
     malformed("payload must be a present byte string (no detached payload)");
-  decodeDeterministic(payloadBytes);
+  const payload = decodeDeterministic(payloadBytes);
   if (!(signature instanceof Uint8Array) || signature.length !== SIGNATURE_LENGTH) {
     malformed(`signature must be ${SIGNATURE_LENGTH} bytes`);
   }
 
   const exact = Uint8Array.from(bytes);
-  return Object.freeze({
+  const signed: SignedObject = Object.freeze({
     bytes: exact,
     protectedBytes,
     payloadBytes,
@@ -175,6 +186,7 @@ export function parseSignedObject(bytes: Uint8Array): SignedObject {
     alg: COSE_ALG_EDDSA,
     id: objectId(exact),
   });
+  return { signed, payload };
 }
 
 /**
