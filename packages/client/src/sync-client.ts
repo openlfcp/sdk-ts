@@ -552,8 +552,12 @@ interface ResourceContext {
   /** The sequences requested in this data round, and those received. */
   expected: HaveVector;
   received: HaveVector;
-  /** Units pushed before the keys and chain were ready, applied in DATA_SYNC. */
-  early: Uint8Array[];
+  /**
+   * DATA_BATCHes pushed before the keys and chain were ready, applied in
+   * DATA_SYNC one batch at a time, so each batch's pre-verified signatures
+   * stay within the verifier's bounded answer cache.
+   */
+  early: (readonly Uint8Array[])[];
   lastHave: number;
   lastKeyRequest: number;
   missingEpochs: DataEpoch[];
@@ -1958,7 +1962,7 @@ export class SyncClient {
     const early = ctx.early;
     ctx.early = [];
     await this.#dataRound(ctx);
-    if (early.length > 0) await this.#onUnits(ctx, early);
+    for (const batch of early) await this.#onUnits(ctx, batch);
   }
 
   /** The offered Snapshot holds units we lack, we can load it, and we did not load it before. */
@@ -2526,7 +2530,7 @@ export class SyncClient {
       ctx.state === "CONTROL_SYNC" ||
       ctx.snapshotPending
     ) {
-      ctx.early.push(...units);
+      ctx.early.push(units);
       return;
     }
     const R = ctx.binding.resourceId;
