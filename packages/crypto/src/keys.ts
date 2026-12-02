@@ -287,13 +287,20 @@ function preparingBackend(): Promise<AsyncEd25519Verify | null> {
 
 /**
  * Bound on pre-verified answers. A single pre-verification drops the oldest
- * answer when the map is full; a batch clears the map first if it would not
- * fit and then keeps every one of its answers, however many, so none is
- * dropped before ordered verification uses it.
+ * answer when the map is full; a batch drops the oldest answers that are not
+ * its own if it would not fit and then keeps every one of its answers,
+ * however many, so none is dropped before ordered verification uses it.
  */
 const PREPARED_LIMIT = 4096;
-/** Pre-verified answers by A ‖ R ‖ S, with the message they were given for. */
-const prepared = new Map<string, { readonly message: Uint8Array; readonly valid: boolean }>();
+/**
+ * Pre-verified answers by A ‖ R ‖ S, with the message they were given for
+ * and how many ordered verifications may still use them (a batch can carry
+ * the same signed bytes more than once).
+ */
+const prepared = new Map<
+  string,
+  { readonly message: Uint8Array; readonly valid: boolean; uses: number }
+>();
 const preparedId = (publicKey: Uint8Array, signature: Uint8Array) =>
   String.fromCharCode(...publicKey, ...signature);
 
@@ -361,6 +368,7 @@ async function prepareOne(
   verify: AsyncEd25519Verify,
   input: Ed25519VerifyInput,
   evict: boolean,
+  uses = 1,
 ): Promise<void> {
   try {
     const { publicKey, message, signature } = input;
@@ -377,14 +385,17 @@ async function prepareOne(
     const sig = Uint8Array.from(signature);
     const id = preparedId(a, sig);
     const known = prepared.get(id);
-    if (known !== undefined && bytesEqual(known.message, message)) return;
+    if (known !== undefined && bytesEqual(known.message, message)) {
+      known.uses = Math.max(known.uses, uses);
+      return;
+    }
     const m = Uint8Array.from(message);
     const valid = (await verify(a, m, sig)) === true;
     if (evict && prepared.size >= PREPARED_LIMIT) {
       const oldest = prepared.keys().next();
       if (oldest.done !== true) prepared.delete(oldest.value);
     }
-    prepared.set(id, { message: m, valid });
+    prepared.set(id, { message: m, valid, uses });
   } catch {
     // e.g. an "unsupported" rejection: nothing recorded, the synchronous path decides.
   }
@@ -419,9 +430,10 @@ export async function prepareEd25519Verify(
  * Pre-verifies many signatures in parallel, for a receive step that holds
  * a whole batch (a DATA_BATCH): on Node's crypto thread pool where there
  * is a synchronous native backend, with WebCrypto where there is none.
- * Each answer is used once by the synchronous `verifyEd25519` for those
- * exact bytes, so the callers keep verifying in their own order and every
- * answer, including the first invalid signature, is the same as without
+ * Each answer is used by the synchronous `verifyEd25519` for those exact
+ * bytes as many times as they occur in `inputs` (repeating a call over
+ * part of the same batch adds no uses), so the callers keep verifying in
+ * their own order and every answer, including the first invalid signature, is the same as without
  * this call. Never throws; whatever it cannot pre-verify is left to the
  * synchronous path.
  */
@@ -432,8 +444,32 @@ export async function prepareEd25519VerifyMany(
     if (inputs.length === 0) return;
     const verify = await preparingBackend();
     if (verify === null) return;
-    if (prepared.size + inputs.length > PREPARED_LIMIT) prepared.clear();
-    await Promise.all(inputs.map((input) => prepareOne(verify, input, false)));
+    // How often each signature occurs here: one answer serves every occurrence.
+    const occurrences = new Map<string, number>();
+    const ids = inputs.map(({ publicKey, signature }) => {
+      if (!(publicKey instanceof Uint8Array) || !(signature instanceof Uint8Array)) return "";
+      const id = preparedId(publicKey, signature);
+      occurrences.set(id, (occurrences.get(id) ?? 0) + 1);
+      return id;
+    });
+    // Make room by dropping the oldest answers that are not this batch's own,
+    // so a second pass over part of a batch keeps the answers of the rest.
+    let fresh = 0;
+    for (const id of occurrences.keys()) if (!prepared.has(id)) fresh += 1;
+    for (const id of fresh === 0 ? [] : prepared.keys()) {
+      if (prepared.size + fresh <= PREPARED_LIMIT) break;
+      if (!occurrences.has(id)) prepared.delete(id);
+    }
+    // One check per distinct signature: a repeat waits for no second answer.
+    const first = new Set<string>();
+    await Promise.all(
+      inputs.map((input, i) => {
+        const id = ids[i] ?? "";
+        if (id !== "" && first.has(id)) return undefined;
+        first.add(id);
+        return prepareOne(verify, input, false, occurrences.get(id) ?? 1);
+      }),
+    );
   } catch {
     // nothing more recorded, the synchronous path decides.
   }
@@ -455,8 +491,8 @@ export async function prepareEd25519VerifyMany(
  * on the encodings and rule 4 is delegated to it; if it throws, the noble
  * path decides. An answer `prepareEd25519Verify` or
  * `prepareEd25519VerifyMany` obtained (thread pool, WebCrypto) for these
- * exact bytes is used instead, once. All paths give the same
- * answer for every input.
+ * exact bytes is used instead, as many times as it was prepared for. All
+ * paths give the same answer for every input.
  */
 export function verifyEd25519(
   publicKey: Uint8Array,
@@ -478,7 +514,8 @@ export function verifyEd25519(
       const id = preparedId(publicKey, signature);
       const answer = prepared.get(id);
       if (answer !== undefined && bytesEqual(answer.message, message)) {
-        prepared.delete(id);
+        answer.uses -= 1;
+        if (answer.uses <= 0) prepared.delete(id);
         return answer.valid;
       }
     }

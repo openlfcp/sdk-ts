@@ -402,6 +402,40 @@ describe("batch pre-verification on Node's thread pool", () => {
     expect(native).not.toHaveBeenCalled();
   });
 
+  it("keeps a full batch's answers when part of it is prepared again", async () => {
+    const native = vi.fn(() => true);
+    setNativeEd25519ForTesting(native);
+    const pool = vi.fn<AsyncEd25519Verify>(async () => false);
+    setNativeEd25519AsyncForTesting(pool);
+    const [a, m, s] = valid();
+    const cases = Array.from({ length: 4097 }, (_, i) => {
+      const sig = Uint8Array.from(s);
+      sig[32] = i & 0xff;
+      sig[33] = i >> 8;
+      return [a, m, sig] as const;
+    });
+    await prepareEd25519VerifyMany(inputs(cases));
+    // A receive step prepares an uncovered run of the same batch once more.
+    await prepareEd25519VerifyMany(inputs(cases.slice(1, 3000)));
+    expect(pool).toHaveBeenCalledTimes(4097);
+    expect(cases.every(([pk, msg, sig]) => !verifyEd25519(pk, msg, sig))).toBe(true);
+    expect(native).not.toHaveBeenCalled();
+  });
+
+  it("checks a repeated signature once and answers every repeat from it", async () => {
+    const native = vi.fn(() => true);
+    setNativeEd25519ForTesting(native);
+    const pool = vi.fn<AsyncEd25519Verify>(async () => true);
+    setNativeEd25519AsyncForTesting(pool);
+    await prepareEd25519VerifyMany(inputs([valid(), valid()]));
+    expect([verifyEd25519(...valid()), verifyEd25519(...valid())]).toEqual([true, true]);
+    expect(pool).toHaveBeenCalledTimes(1);
+    expect(native).not.toHaveBeenCalled();
+    // Each answer serves only the occurrences it was prepared for.
+    expect(verifyEd25519(...valid())).toBe(true);
+    expect(native).toHaveBeenCalledTimes(1);
+  });
+
   it("uses WebCrypto in parallel where there is no sync native backend", async () => {
     setNativeEd25519ForTesting(null);
     const web = vi.fn<AsyncEd25519Verify>(async () => false);
