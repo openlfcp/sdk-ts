@@ -431,6 +431,53 @@ describe("DataUnitApplier.receiveBatch", () => {
     ).toEqual(want);
   });
 
+  it("keeps a wire-size mixed DATA_BATCH's pre-verified answers past a noncanonical signature", async () => {
+    const host = "process"; // not named directly: the packages run outside Node too
+    const getBuiltin = (globalThis as Record<string, unknown>)[host] as {
+      getBuiltinModule: (id: string) => { verify: (...args: unknown[]) => unknown };
+    };
+    const nodeCrypto = getBuiltin.getBuiltinModule("node:crypto");
+    const [a, b] = (await units("a", "b")).map((x) => x.bytes);
+    if (a === undefined || b === undefined) throw new Error("units");
+    await applier(textHandler([])).receiveBatch(VIEW, [a]); // detection
+    // 4,096 distinct pool-eligible signatures (S < L), one covered unit, and one
+    // signature with S = 2^256 - 1 that Ed25519 rule 1 rejects: 4,098 objects.
+    const uncovered = Array.from({ length: 4096 }, (_, index) => {
+      const bytes = Uint8Array.from(b);
+      bytes[bytes.length - 32] = index & 0xff;
+      bytes[bytes.length - 31] = index >> 8;
+      return bytes;
+    });
+    const noncanonical = Uint8Array.from(b);
+    noncanonical.fill(0xff, noncanonical.length - 32);
+    const batch = [uncovered[0] as Uint8Array, noncanonical, a, ...uncovered.slice(1)];
+    const hex = (bytes: Uint8Array) =>
+      Array.from(bytes, (x) => x.toString(16).padStart(2, "0")).join("");
+    const spy = vi.spyOn(nodeCrypto, "verify");
+    spy.mockClear(); // an earlier spy on verify may still be in place, with its calls
+    try {
+      const mixed = applier(textHandler([]));
+      let head: Awaited<ReturnType<typeof mixed.receiveBatch>> = [];
+      // The full-batch prepare, then the ordered checks, as SyncClient.#onUnits runs them.
+      await mixed.transaction(async () => {
+        await mixed.prepare(VIEW, batch);
+        head = await mixed.receiveBatch(VIEW, batch.slice(0, 2));
+        await mixed.acceptCovered(VIEW, a);
+        await mixed.receiveBatch(VIEW, batch.slice(3));
+      });
+      const pool = spy.mock.calls.filter((c) => typeof c[4] === "function");
+      const sync = spy.mock.calls.length - pool.length;
+      expect({ pool: pool.length, sync }).toEqual({ pool: 4097, sync: 0 });
+      // Each pool-eligible signature is checked once; the rule-1 failure never is.
+      const checked = new Set(pool.map((c) => hex(c[3] as Uint8Array)));
+      expect(checked.size).toBe(4097);
+      expect(checked.has(hex(noncanonical.subarray(noncanonical.length - 64)))).toBe(false);
+      expect(head[1]).toMatchObject({ kind: "rejected", wireCode: "INVALID_SIGNATURE" });
+    } finally {
+      spy.mockRestore();
+    }
+  }, 30_000);
+
   it("falls back to one unit at a time without applyBatch, or when it throws", async () => {
     const plain: string[] = [];
     const u = await units("a", "boom", "b");
