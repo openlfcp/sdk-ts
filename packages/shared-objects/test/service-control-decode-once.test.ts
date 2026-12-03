@@ -95,6 +95,23 @@ describe("A§3.5 decode once on a cold client of C", () => {
     expect(result.refused.map((r) => r.diagnostic)).toEqual(["INVALID_AUTOMERGE_BYTES"]);
   });
 
+  it("checks a received or written change once", () => {
+    const [unit] = year.units;
+    if (unit === undefined) throw new Error("a unit");
+    let before = changeDecodeCount();
+    const replica = ServiceControlReplica.empty(year.options);
+    expect(replica.receive(frameChange(unit.bytes), unit).admitted.length).toBe(1);
+    // frameChange checks the bytes it frames; receive checks them once more.
+    expect(changeDecodeCount() - before).toBe(2);
+    const root = { signer: year.options.root, signerClass: "root" as const, actorSeq: 1 };
+    before = changeDecodeCount();
+    const written = ServiceControlReplica.empty(year.options).write(root, [
+      { intent: "initialize", attemptId: "once", createdAt: "2026-01-05T00:00:00Z" },
+    ]);
+    expect(written).not.toBeNull();
+    expect(changeDecodeCount() - before).toBe(1);
+  });
+
   it("refuses a unit bound to another signer as before, its actor derived once", () => {
     const root = year.options.root;
     const other = year.units.find((u) => u.signer.some((b, k) => b !== root[k]));

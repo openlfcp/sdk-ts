@@ -294,7 +294,8 @@ export class ServiceControlReplica {
   }
 
   receive(plaintext: Uint8Array, writer: ServiceControlWriter): ServiceControlReceiveResult {
-    return this.receiveChanges([{ ...writer, bytes: unframeChange(plaintext).bytes }]);
+    const change = unframeChange(plaintext);
+    return this.receiveChanges([{ ...writer, bytes: change.bytes, change }]);
   }
 
   /**
@@ -439,7 +440,8 @@ export class ServiceControlReplica {
     if (bytes === undefined) return null;
     const change = checkChange(bytes);
     const r = this.receiveChanges([{ ...writer, bytes: change.bytes, change }]);
-    if (r.admitted.includes(change.hash)) return checkChange(bytes);
+    // Admission keeps its own copy of the bytes: `change` is the caller's.
+    if (r.admitted.includes(change.hash)) return change;
     const refused = r.refused.find((x) => x.hash === change.hash);
     if (refused !== undefined && !refused.held)
       throw new ServiceControlAdmissionError(
