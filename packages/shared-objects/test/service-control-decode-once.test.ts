@@ -6,12 +6,23 @@
 import * as A from "@automerge/automerge";
 import { describe, expect, it } from "vitest";
 import {
+  type CheckedChange,
   changeDecodeCount,
   checkChange,
   decodedView,
   frameChange,
 } from "../src/admission/framing.js";
 import { ServiceControlReplica, serviceControlCodecFor } from "../src/service-control/index.js";
+import {
+  edit,
+  initial,
+  last,
+  put,
+  request,
+  resource,
+  root,
+  uid,
+} from "./support/service-control.js";
 import { syntheticYear } from "./support/service-control-year.js";
 
 describe("A§3.5 decode once on a cold client of C", () => {
@@ -132,5 +143,35 @@ describe("A§3.5 decode once on a cold client of C", () => {
       for (const field of ["hash", "actor", "seq", "startOp", "time", "deps", "ops"] as const)
         expect(view[field]).toEqual(engine[field]);
     }
+  });
+
+  describe("a request created after the initial change", () => {
+    const options = { resource, root, genesisSigner: root };
+    const author = { signer: root, signerClass: "root" as const };
+    const genesis = initial();
+    const requestBytes = (key: string): Uint8Array =>
+      last(
+        edit(genesis, root, (d) => {
+          put(d.requests, key, request("check"));
+          d.requests[key].args.payload = new Uint8Array([1, 2, 3]);
+        }),
+      );
+    const receive = (unit: { bytes: Uint8Array } | { bytes: Uint8Array; change: CheckedChange }) =>
+      ServiceControlReplica.fromChanges(
+        [
+          { ...author, actorSeq: 1, bytes: last(genesis) },
+          { ...author, actorSeq: 2, ...unit },
+        ],
+        options,
+      ).replica;
+
+    it("keeps a request whose key is invalid out of the history", () => {
+      const replica = receive({ bytes: requestBytes(`${uid(1)}/suffix`) });
+      const state = replica.validate();
+      expect(state.problems.map((p) => p.diagnostic)).toContain("INVALID_KEY");
+      expect(Object.keys(state.requests)).toEqual([]);
+      expect(replica.requestHistory()).toEqual([]);
+    });
+
   });
 });
