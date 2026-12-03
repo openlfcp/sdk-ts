@@ -568,7 +568,6 @@ describe("DataUnitApplier.receiveBatch", () => {
       bytes[bytes.length - 29] = (b[b.length - 29] as number) ^ 1;
       return bytes;
     });
-    const oldest = forged[0] as Uint8Array;
     const unrelated = applier(textHandler([]));
     let resume = () => {};
     const wait = new Promise<void>((resolve) => {
@@ -593,10 +592,12 @@ describe("DataUnitApplier.receiveBatch", () => {
         .catch(() => undefined);
     const spy = vi.spyOn(nodeCrypto, "verify");
     try {
-      await aborted(forged.slice(0, 4096)); // fills the cache, oldest first
-      await aborted(forged.slice(4096)); // needs room: the oldest is evictable
+      await aborted(forged.slice(0, 4096)); // fills the cache
+      await aborted(forged.slice(4096)); // needs room: one of the first batch's answers is evictable
       spy.mockClear();
-      await other.prepare(VIEW, [oldest]);
+      // Answers enter the cache as the pool completes them, so which of the
+      // first batch's answers went is not fixed; exactly one of them did.
+      await other.prepare(VIEW, forged.slice(0, 4096));
       const pool = spy.mock.calls.filter((call) => typeof call[4] === "function").length;
       expect(pool).toBe(1);
     } finally {
