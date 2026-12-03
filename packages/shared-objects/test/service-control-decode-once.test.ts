@@ -26,6 +26,19 @@ describe("A§3.5 decode once on a cold client of C", () => {
     expect(changeDecodeCount() - before).toBe(year.units.length);
   });
 
+  it("refuses a unit bound to another signer as before, its actor derived once", () => {
+    const root = year.options.root;
+    const other = year.units.find((u) => u.signer.some((b, k) => b !== root[k]));
+    if (other === undefined) throw new Error("a unit of another signer");
+    const replica = ServiceControlReplica.fromChanges(year.units.slice(0, 1), year.options).replica;
+    // Twice: the root's actor derived, then taken from the cache. A change of another actor
+    // carried by the root's unit is CHANGE_ACTOR_MISMATCH either way.
+    for (let i = 0; i < 2; i++) {
+      const r = replica.receiveChanges([{ ...other, signer: root, signerClass: "root" }]);
+      expect(r.refused.map((x) => x.diagnostic)).toEqual(["CHANGE_ACTOR_MISMATCH"]);
+    }
+  });
+
   it("reads each change as the engine's decode gives it", () => {
     for (const { bytes } of year.units) {
       const view = decodedView(checkChange(bytes));

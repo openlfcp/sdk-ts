@@ -39,6 +39,7 @@ import {
   type ServiceControlOptions,
   type ServiceControlWriter,
   type ServiceControlWriterClass,
+  serviceControlActorHex,
 } from "./admission.js";
 import { isObject, ScReader } from "./reader.js";
 import {
@@ -632,7 +633,7 @@ export function serviceControlCodecFor(unit: {
   readonly resourceId: ResourceId;
   readonly actor: PrincipalId;
 }) {
-  const actor = toHex(deriveServiceControlActorId(unit.resourceId, unit.actor));
+  const actor = serviceControlActorHex(unit.resourceId, unit.actor);
   const bound = (change: CheckedChange): CheckedChange => checkChangeActor(change, actor);
   return Object.freeze({
     dataProfile: SERVICE_CONTROL_PROFILE_ID,

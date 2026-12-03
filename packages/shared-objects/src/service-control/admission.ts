@@ -2,6 +2,7 @@ import * as A from "@automerge/automerge";
 import {
   actorSequence,
   bytesEqual,
+  ID32_LENGTH,
   LfcpError,
   type PrincipalId,
   type ResourceId,
@@ -139,6 +140,28 @@ export interface ServiceControlOptions {
   readonly genesisSigner: PrincipalId;
 }
 
+/** A§3.5 (E-030): the hex §2 actor of a signer of C, by its Resource and signer (hex). */
+const ACTORS = new Map<string, string>();
+const ACTORS_KEPT = 1024;
+
+/**
+ * The hex actor ID §2 binds to `signer` in C (deriveServiceControlActorId),
+ * derived once per Resource and signer: every unit of a signer is bound to it.
+ */
+export function serviceControlActorHex(resource: ResourceId, signer: PrincipalId): string {
+  const raw = (id: unknown) => id instanceof Uint8Array && id.length === ID32_LENGTH;
+  // Anything but two raw IDs is derived, so that it fails as deriveServiceControlActorId does.
+  if (!raw(resource) || !raw(signer)) return toHex(deriveServiceControlActorId(resource, signer));
+  const key = toHex(resource) + toHex(signer);
+  let actor = ACTORS.get(key);
+  if (actor === undefined) {
+    actor = toHex(deriveServiceControlActorId(resource, signer));
+    if (ACTORS.size >= ACTORS_KEPT) ACTORS.clear();
+    ACTORS.set(key, actor);
+  }
+  return actor;
+}
+
 /**
  * The checks of a unit that need no document, on every unit, duplicates
  * included, before SOP §14.1 sequence holding: the actor (§2), and SC0 for a
@@ -151,7 +174,7 @@ export function checkServiceControlUnit(
 ): void {
   if (change.deps.length === 0 && new ReferenceHistory().check(parsedOf(change)) !== null)
     refuseServiceControl("INVALID_AUTOMERGE_BYTES", "the initial change fails SOP §11.4");
-  checkChangeActor(change, toHex(deriveServiceControlActorId(options.resource, writer.signer)));
+  checkChangeActor(change, serviceControlActorHex(options.resource, writer.signer));
   if (
     change.deps.length === 0 &&
     (change.seq !== 1 ||
