@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   type CborValue,
   cborMap,
+  decodeDeterministic,
   decodeStrict,
   encode,
   isDeterministic,
@@ -351,5 +352,81 @@ describe("properties", () => {
       expect(codeOf(() => decodeStrict(longer))).toBe("CBOR_NON_CANONICAL");
       expect(isDeterministic(longer)).toBe(false);
     }
+  });
+});
+
+/** The §5.2 check by its definition: decode strictly, encode again, compare. */
+const reencodes = (bytes: Uint8Array): boolean => {
+  try {
+    return toHex(encode(decodeStrict(bytes))) === toHex(bytes);
+  } catch (e) {
+    if (e instanceof LfcpError) return false;
+    throw e;
+  }
+};
+
+describe("deterministic check while decoding (§5.2, no re-encode)", () => {
+  it.each([
+    // unsorted keys, at the top and nested
+    ["a202000100", "CBOR_NON_CANONICAL"],
+    ["a2186400200a", "CBOR_NON_CANONICAL"],
+    ["a2616201616100", "CBOR_NON_CANONICAL"],
+    ["81a1008201a202000100", "CBOR_NON_CANONICAL"],
+    // duplicate keys, adjacent and not
+    ["a201000100", "CBOR_DUPLICATE_KEY"],
+    ["a3010002000100", "CBOR_DUPLICATE_KEY"],
+    // non-shortest integers and lengths
+    ["1817", "CBOR_NON_CANONICAL"],
+    ["190017", "CBOR_NON_CANONICAL"],
+    ["1a0000ffff", "CBOR_NON_CANONICAL"],
+    ["1b00000000ffffffff", "CBOR_NON_CANONICAL"],
+    ["3817", "CBOR_NON_CANONICAL"],
+    ["580100", "CBOR_NON_CANONICAL"],
+    ["780161", "CBOR_NON_CANONICAL"],
+    ["980000", "CBOR_NON_CANONICAL"],
+    ["b80000", "CBOR_NON_CANONICAL"],
+    ["8201590001ff", "CBOR_NON_CANONICAL"],
+    // indefinite lengths
+    ["9fff", "CBOR_INDEFINITE_LENGTH"],
+    ["5f4101ff", "CBOR_INDEFINITE_LENGTH"],
+    ["7f6161ff", "CBOR_INDEFINITE_LENGTH"],
+    ["bf0000ff", "CBOR_INDEFINITE_LENGTH"],
+    ["a1009fff", "CBOR_INDEFINITE_LENGTH"],
+    // a text string the UTF-8 decoder shortens: a leading byte order mark
+    ["63efbbbf", "CBOR_NON_CANONICAL"],
+    ["64efbbbf61", "CBOR_NON_CANONICAL"],
+    ["a164efbbbf6100", "CBOR_NON_CANONICAL"],
+  ])("decodeDeterministic(%s) -> %s", (h, code) => {
+    expect(codeOf(() => decodeDeterministic(fromHex(h)))).toBe(code);
+    expect(isDeterministic(fromHex(h))).toBe(false);
+    expect(reencodes(fromHex(h))).toBe(false);
+  });
+
+  it("keeps a byte order mark that is not at the start of the text", () => {
+    const bytes = encode("a\ufeff");
+    expect(toHex(bytes)).toBe("6461efbbbf");
+    expect(decodeDeterministic(bytes)).toBe("a\ufeff");
+    expect(isDeterministic(bytes)).toBe(true);
+  });
+
+  it("agrees with the re-encode comparison on random and mutated encodings", () => {
+    const rand = prng(0x5e);
+    let rejected = 0;
+    for (let i = 0; i < 2000; i += 1) {
+      const bytes = encode(randomValue(rand, 0));
+      expect(isDeterministic(bytes)).toBe(true);
+      const mutated = Uint8Array.from(bytes);
+      const flips = 1 + Math.floor(rand() * 3);
+      for (let f = 0; f < flips; f += 1) {
+        const at = Math.floor(rand() * mutated.length);
+        mutated[at] = (mutated[at] as number) ^ (1 << Math.floor(rand() * 8));
+      }
+      const ok = reencodes(mutated);
+      if (!ok) rejected += 1;
+      expect(isDeterministic(mutated)).toBe(ok);
+      if (ok) expect(toHex(encode(decodeDeterministic(mutated)))).toBe(toHex(mutated));
+      else expect(() => decodeDeterministic(mutated)).toThrow(LfcpError);
+    }
+    expect(rejected).toBeGreaterThan(0);
   });
 });
