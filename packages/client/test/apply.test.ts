@@ -606,6 +606,57 @@ describe("DataUnitApplier.receiveBatch", () => {
     }
   }, 30_000);
 
+  it("keeps an overlapping call's answers pinned after the call it joined ends", async () => {
+    const host = "process"; // not named directly: the packages run outside Node too
+    const getBuiltin = (globalThis as Record<string, unknown>)[host] as {
+      getBuiltinModule: (id: string) => { verify: (...args: unknown[]) => unknown };
+    };
+    const nodeCrypto = getBuiltin.getBuiltinModule("node:crypto");
+    const [a, b] = (await units("a", "b")).map((x) => x.bytes);
+    if (a === undefined || b === undefined) throw new Error("units");
+    await applier(textHandler([])).receiveBatch(VIEW, [a]); // detection
+    // 4,098 distinct pool-eligible signatures, none of them an earlier test's.
+    const forged = Array.from({ length: 4098 }, (_, index) => {
+      const bytes = Uint8Array.from(b);
+      bytes[bytes.length - 32] = index & 0xff;
+      bytes[bytes.length - 31] = (index >> 8) | 0x40;
+      bytes[bytes.length - 29] = (b[b.length - 29] as number) ^ 1;
+      return bytes;
+    });
+    const [mine, ...others] = forged as [Uint8Array, ...Uint8Array[]];
+    const shared = applier(textHandler([]));
+    let finishFirst = () => {};
+    const firstMayEnd = new Promise<void>((resolve) => {
+      finishFirst = resolve;
+    });
+    let startFirst = () => {};
+    const firstStarted = new Promise<void>((resolve) => {
+      startFirst = resolve;
+    });
+    const first = shared.transaction(async () => {
+      startFirst();
+      await firstMayEnd;
+    });
+    await firstStarted;
+    const spy = vi.spyOn(nodeCrypto, "verify");
+    try {
+      const second = shared.transaction(async () => {
+        finishFirst();
+        await first; // the call it joined has ended; this one is still open
+        await shared.prepare(VIEW, [mine]);
+        await applier(textHandler([])).prepare(VIEW, others); // needs every unpinned slot
+        spy.mockClear();
+        await shared.prepare(VIEW, [mine]);
+        return spy.mock.calls.filter((call) => typeof call[4] === "function").length;
+      });
+      expect(await second).toBe(0);
+    } finally {
+      spy.mockRestore();
+      finishFirst();
+      await first;
+    }
+  }, 30_000);
+
   it.each([
     ["one unit at a time", () => textHandler([])],
     ["applyBatch", () => batchHandler({ calls: 0, merged: [] })],

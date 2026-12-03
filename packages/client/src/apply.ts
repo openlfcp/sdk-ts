@@ -380,6 +380,8 @@ export class DataUnitApplier {
   #crashed: DataUnitId[] = [];
   /** The open receive batch's hold on its pre-verified answers (#held). */
   #hold: PreparedEd25519Hold | undefined;
+  /** How many calls share #hold (the storage batch's depth). */
+  #holdDepth = 0;
 
   constructor(options: DataUnitApplierOptions) {
     this.#options = options;
@@ -481,18 +483,21 @@ export class DataUnitApplier {
   /**
    * One storage batch that keeps the signatures pre-verified inside it
    * until it ends: a release of held units pre-verifies again, and must not
-   * drop answers the batch's ordered checks have not used yet. A nested
-   * call shares the outermost batch's hold, which ends with that batch.
+   * drop answers the batch's ordered checks have not used yet. A nested or
+   * overlapping call joins the open storage batch and shares its hold, which
+   * ends when the last of them does, as the storage batch commits.
    */
   async #held<T>(call: () => Promise<T>): Promise<T> {
-    if (this.#hold !== undefined) return this.#storage.batch(call);
-    const hold = holdPreparedEd25519();
-    this.#hold = hold;
+    this.#hold ??= holdPreparedEd25519();
+    this.#holdDepth += 1;
     try {
       return await this.#storage.batch(call);
     } finally {
-      this.#hold = undefined;
-      hold.release();
+      this.#holdDepth -= 1;
+      if (this.#holdDepth === 0) {
+        this.#hold?.release();
+        this.#hold = undefined;
+      }
     }
   }
 
