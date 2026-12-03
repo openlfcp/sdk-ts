@@ -23,6 +23,14 @@ import type { LfcpStorage } from "@openlfcp/storage";
  *   never given to the engine again, here or on later delivery, and
  *   surfaced. The mark stays, so a re-delivered copy is refused too.
  *
+ * With a batch's storage (BatchMarks), the removal of a record whose items
+ * are all unsuspected is written in the batch's own transaction, with the
+ * rows of the units it applied: one synced write fewer per batch. A crash
+ * before that commit loses those rows (they are fetched again) and leaves
+ * the record, so its units are retried alone once; none of them is blamed
+ * for it. A record that clears a suspect, or covers one, is removed at
+ * once as before, so a crash after its call never counts against it.
+ *
  * So a single crash mid-apply (the normal crash-restart path) only costs a
  * retry; a unit is blamed only when it crashed the engine twice by itself.
  * A poison unit costs at most three process restarts (batch, alone, then
@@ -50,15 +58,33 @@ export const snapshotItem = (id: Uint8Array): EngineItem => `snapshot:${toHex(id
 /** How often an item crashed the engine: 1 suspect (applied alone), 2+ quarantined. */
 export type Suspicion = 0 | 1 | 2;
 
+/** A storage batch that writes local marks in its own commit (ReceiveBatchStorage). */
+export interface BatchMarks {
+  /** Holds the write for the open batch's commit; false outside a batch. */
+  holdMark(key: string, value: string | null): boolean;
+  /** Drops a held write of `key`. */
+  dropMark(key: string): void;
+}
+
 export class EngineGuard {
   readonly #storage: Pick<LfcpStorage, "localMarks" | "commit">;
   readonly #scope: string;
+  readonly #batch: BatchMarks | undefined;
   readonly #suspects = new Map<string, Map<string, number>>();
   readonly #recovering = new Map<string, Promise<EngineItem[]>>();
 
-  constructor(storage: Pick<LfcpStorage, "localMarks" | "commit">, scope: "units" | "snapshots") {
+  /**
+   * @param batch where a record's removal may wait for the open batch's
+   *   commit; without it every removal is written at once.
+   */
+  constructor(
+    storage: Pick<LfcpStorage, "localMarks" | "commit">,
+    scope: "units" | "snapshots",
+    batch?: BatchMarks,
+  ) {
     this.#storage = storage;
     this.#scope = scope;
+    this.#batch = batch;
   }
 
   #applying(R: string): string {
@@ -123,6 +149,8 @@ export class EngineGuard {
   async run<T>(resource: ResourceId, items: readonly EngineItem[], call: () => T | Promise<T>) {
     const R = toHex(resource);
     if (items.length === 0) return call();
+    // A removal still held for the batch must not land after this record.
+    this.#batch?.dropMark(this.#applying(R));
     await this.#mark([
       { op: "put-local-mark", key: this.#applying(R), value: JSON.stringify(items) },
     ]);
@@ -140,6 +168,8 @@ export class EngineGuard {
 
   async #settled(R: string, items: readonly EngineItem[], passed: boolean): Promise<void> {
     const counts = this.#suspects.get(R);
+    const suspected = items.some((item) => (counts?.get(item) ?? 0) > 0);
+    if (!suspected && this.#batch?.holdMark(this.#applying(R), null)) return;
     const cleared = passed ? items.filter((item) => counts?.get(item) === 1) : [];
     for (const item of cleared) counts?.delete(item);
     await this.#mark([

@@ -123,10 +123,11 @@ describe("E-030l: one storage transaction per DATA_BATCH on the receive path", (
             const before = { ...n };
             const outcomes = await applier.receiveBatch(year.view, run);
             expect(outcomes.map((o) => o.kind)).toEqual(run.map(() => "applied"));
-            // One transaction for the units' writes; the crash-loop record is the other two.
+            // One transaction for the units' writes and the crash-loop record's
+            // removal; the record itself is the other one.
             expect(n.unitCommits - before.unitCommits).toBe(1);
             expect(n.recordSeen - before.recordSeen).toBe(0);
-            expect(n.commits - before.commits).toBe(3);
+            expect(n.commits - before.commits).toBe(2);
           }
           expect(profile.state()).toEqual(reference);
           await expectAllMerged(durable);

@@ -97,6 +97,8 @@ export class ReceiveBatchStorage implements Inner {
   #byActor = new Map<string, Set<string>>();
   /** At least the highest sequence held per (resource, actor): a range above it holds none. */
   #topSeq = new Map<string, bigint>();
+  /** Local marks written with the held rows (holdMark); a direct write of a key drops it first. */
+  #marks = new Map<string, string | null>();
   /** While a commit is held: each row it changed, with its state before (undefined: new). */
   #undo: Map<string, StoredDataUnit | undefined> | null = null;
   #depth = 0;
@@ -111,6 +113,22 @@ export class ReceiveBatchStorage implements Inner {
 
   get localMarks(): Inner["localMarks"] {
     return this.#inner.localMarks;
+  }
+
+  /**
+   * Holds a local-mark write for the open batch's commit, so it is stored
+   * with the batch's rows, in their transaction; false (nothing held)
+   * outside a batch. Reads of local marks do not see it.
+   */
+  holdMark(key: string, value: string | null): boolean {
+    if (this.#depth === 0) return false;
+    this.#marks.set(key, value);
+    return true;
+  }
+
+  /** Drops the held write of `key`: the caller is about to write it directly. */
+  dropMark(key: string): void {
+    this.#marks.delete(key);
   }
 
   /** Opens a batch, or joins the open one. */
@@ -140,7 +158,7 @@ export class ReceiveBatchStorage implements Inner {
   }
 
   async #flush(): Promise<void> {
-    if (this.#rows.size === 0) return;
+    if (this.#rows.size === 0 && this.#marks.size === 0) return;
     const writes = [...this.#rows.values()].map(
       (u): StorageWrite => ({
         op: "put-data-unit",
@@ -150,6 +168,8 @@ export class ReceiveBatchStorage implements Inner {
         accepted: u.accepted,
       }),
     );
+    for (const [key, value] of this.#marks) writes.push({ op: "put-local-mark", key, value });
+    this.#marks = new Map();
     this.#rows = new Map();
     this.#byTuple = new Map();
     this.#byActor = new Map();

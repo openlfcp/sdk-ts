@@ -388,8 +388,9 @@ export class DataUnitApplier {
     this.#handlers = new Map(options.handlers.map((h) => [h.dataProfile, h]));
     this.#storage = new ReceiveBatchStorage(options.storage);
     this.#seen = new StoredSeenUnits(this.#storage);
-    // The crash-loop record must be durable before the engine runs: not batched.
-    this.#guard = new EngineGuard(options.storage, "units");
+    // The crash-loop record must be durable before the engine runs: written
+    // directly. Its removal may go with the batch's rows (EngineGuard).
+    this.#guard = new EngineGuard(options.storage, "units", this.#storage);
   }
 
   /** Once per Resource: a leftover apply record becomes suspects; second-time crashers are quarantined. */
