@@ -1,0 +1,54 @@
+# The A§3.5 budget of C on a CI runner: a synthetic 365-day year received
+# cold into SQLite (cold connect ≤ 10 s), and its admission (≤ 5 s) and cold
+# client connect (≤ 10 s). The figures go to the job summary. The two files
+# run one after the other, so they do not share the runner's CPUs.
+name: Service-control year
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * *"
+  push:
+    paths:
+      - .github/workflows/service-control-year.yml
+      - conformance/service-control/**
+      - packages/client/src/**
+      - packages/shared-objects/src/**
+      - packages/storage-node/src/**
+      - packages/wire/src/**
+
+permissions:
+  contents: read
+
+jobs:
+  year:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      LFCP_SC_YEAR: "365"
+      LFCP_SC_STORAGE: sqlite
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Cold receive of the year (SQLite)
+        # bash -eo pipefail: a failing Vitest fails the step through tee.
+        shell: bash
+        run: pnpm exec vitest run --project sdk-ts conformance/service-control/cold-sync.test.ts | tee cold-sync.log
+      - name: Admission and cold connect of the year
+        # bash -eo pipefail: a failing Vitest fails the step through tee.
+        shell: bash
+        run: pnpm exec vitest run --project sdk-ts conformance/service-control/year.test.ts | tee year.log
+      - name: Figures
+        if: always()
+        run: |
+          {
+            echo '```'
+            grep -h '^E-030' cold-sync.log year.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

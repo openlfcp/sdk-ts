@@ -29,6 +29,13 @@ export type NativeEd25519Verify = (
 interface NodeCryptoLike {
   createPublicKey(options: { key: Uint8Array; format: "der"; type: "spki" }): unknown;
   verify(algorithm: null, data: Uint8Array, key: unknown, signature: Uint8Array): boolean;
+  verify(
+    algorithm: null,
+    data: Uint8Array,
+    key: unknown,
+    signature: Uint8Array,
+    callback: (error: Error | null, valid: boolean) => void,
+  ): void;
 }
 
 /** DER SubjectPublicKeyInfo prefix of an Ed25519 key (RFC 8410). */
@@ -54,10 +61,10 @@ function loadNodeCrypto(): NodeCryptoLike | undefined {
     : undefined;
 }
 
-/** A native verifier over Node's crypto, caching one key object per public key. */
-export function nodeCryptoVerifier(nodeCrypto: NodeCryptoLike): NativeEd25519Verify {
+/** Node's key object for an Ed25519 public key, one cached per key. */
+function nodeKeyCache(nodeCrypto: NodeCryptoLike): (publicKey: Uint8Array) => unknown {
   const keys = new Map<string, unknown>();
-  return (publicKey, message, signature) => {
+  return (publicKey) => {
     const id = String.fromCharCode(...publicKey);
     let key = keys.get(id);
     if (key === undefined) {
@@ -68,8 +75,30 @@ export function nodeCryptoVerifier(nodeCrypto: NodeCryptoLike): NativeEd25519Ver
       if (keys.size >= KEY_CACHE_LIMIT) keys.clear();
       keys.set(id, key);
     }
-    return nodeCrypto.verify(null, message, key, signature);
+    return key;
   };
+}
+
+/** A native verifier over Node's crypto, caching one key object per public key. */
+export function nodeCryptoVerifier(nodeCrypto: NodeCryptoLike): NativeEd25519Verify {
+  const keyOf = nodeKeyCache(nodeCrypto);
+  return (publicKey, message, signature) =>
+    nodeCrypto.verify(null, message, keyOf(publicKey), signature);
+}
+
+/**
+ * The same check on Node's crypto thread pool (`crypto.verify` with a
+ * callback), so that many signatures are verified in parallel off the
+ * main thread.
+ */
+export function nodeCryptoVerifierAsync(nodeCrypto: NodeCryptoLike): AsyncEd25519Verify {
+  const keyOf = nodeKeyCache(nodeCrypto);
+  return (publicKey, message, signature) =>
+    new Promise((resolve, reject) => {
+      nodeCrypto.verify(null, message, keyOf(publicKey), signature, (error, valid) =>
+        error === null ? resolve(valid) : reject(error),
+      );
+    });
 }
 
 interface Probe {
@@ -207,6 +236,21 @@ export async function detectWebCryptoEd25519(): Promise<AsyncEd25519Verify | nul
     const subtle = loadSubtle();
     if (subtle === undefined) return null;
     const verify = webCryptoVerifier(subtle);
+    return (await passesProbesAsync(verify)) ? verify : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Detects a trustworthy native verifier that runs on Node's thread pool;
+ * null if there is none. It must pass the probes, asynchronously.
+ */
+export async function detectNativeEd25519Async(): Promise<AsyncEd25519Verify | null> {
+  try {
+    const nodeCrypto = loadNodeCrypto();
+    if (nodeCrypto === undefined) return null;
+    const verify = nodeCryptoVerifierAsync(nodeCrypto);
     return (await passesProbesAsync(verify)) ? verify : null;
   } catch {
     return null;

@@ -236,6 +236,24 @@ const CHECKPOINTS = "checkpoints";
 
 export class SqliteLfcpStorage implements LfcpStorage {
   readonly #db: Database.Database;
+  /**
+   * Prepares each statement once per connection: the receive path runs the
+   * same few statements for every unit, and preparing them each time cost
+   * more than running them.
+   */
+  readonly #cached = (() => {
+    const statements = new Map<string, Database.Statement>();
+    return {
+      prepare: (sql: string): Database.Statement => {
+        let statement = statements.get(sql);
+        if (statement === undefined) {
+          statement = this.#db.prepare(sql);
+          statements.set(sql, statement);
+        }
+        return statement;
+      },
+    };
+  })();
   /** The schema version after migration. */
   readonly schemaVersion: number;
   #keyring: LocalStateKeyring | null = null;
@@ -325,7 +343,7 @@ export class SqliteLfcpStorage implements LfcpStorage {
   }
 
   #writeMeta(meta: LocalStateMeta): void {
-    this.#db
+    this.#cached
       .prepare(
         "INSERT INTO local_state (id, meta) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET meta = excluded.meta",
       )
@@ -361,7 +379,7 @@ export class SqliteLfcpStorage implements LfcpStorage {
     };
     const write = (rows: readonly ResealRow[]): Promise<void> =>
       this.#tx(() => {
-        const update = this.#db.prepare(
+        const update = this.#cached.prepare(
           "UPDATE profile_checkpoints SET state = ? WHERE resource_id = ? AND state = ?",
         );
         for (const r of rows)
@@ -422,11 +440,11 @@ export class SqliteLfcpStorage implements LfcpStorage {
   }
 
   #all(sql: string, ...params: unknown[]): Row[] {
-    return this.#db.prepare(sql).all(...params) as Row[];
+    return this.#cached.prepare(sql).all(...params) as Row[];
   }
 
   #get(sql: string, ...params: unknown[]): Row | undefined {
-    return this.#db.prepare(sql).get(...params) as Row | undefined;
+    return this.#cached.prepare(sql).get(...params) as Row | undefined;
   }
 
   /** Runs `fn` synchronously in one BEGIN IMMEDIATE transaction and settles with its result. */
@@ -528,7 +546,7 @@ export class SqliteLfcpStorage implements LfcpStorage {
   /** Inserts an immutable object; the same ID with other bytes throws (rolling the batch back). */
   #immutable(table: string, idColumn: string, id: Uint8Array, row: Row, what: string): void {
     const columns = Object.keys(row);
-    const result = this.#db
+    const result = this.#cached
       .prepare(
         `INSERT INTO ${table} (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")}) ON CONFLICT (${idColumn}) DO NOTHING`,
       )
@@ -541,7 +559,7 @@ export class SqliteLfcpStorage implements LfcpStorage {
   }
 
   #apply(w: StorageWrite): void {
-    const db = this.#db;
+    const db = this.#cached;
     switch (w.op) {
       case "put-control-records":
         for (const r of w.records)
@@ -817,7 +835,7 @@ export class SqliteLfcpStorage implements LfcpStorage {
     detail: string | null,
     accepted: boolean,
   ): void {
-    this.#db
+    this.#cached
       .prepare(
         `INSERT INTO data_units (unit_id, resource_id, data_epoch, actor, actor_seq, prev_id, control_head, bytes, status, detail, accepted)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -902,7 +920,9 @@ export class SqliteLfcpStorage implements LfcpStorage {
     withStatus: (res, status) =>
       this.#read(() =>
         this.#all(
-          "SELECT * FROM data_units WHERE resource_id = ? AND status = ? ORDER BY actor, actor_seq, unit_id",
+          // INDEXED BY: otherwise SQLite walks the tuple index for the ORDER BY, every unit of
+          // the Resource, though few have the status (the receive path asks for "held").
+          "SELECT * FROM data_units INDEXED BY data_units_by_status WHERE resource_id = ? AND status = ? ORDER BY actor, actor_seq, unit_id",
           blob(res),
           status,
         ).map(storedUnit),
@@ -1057,7 +1077,7 @@ export class SqliteLfcpStorage implements LfcpStorage {
             "SEQUENCE_REUSE",
             `the actor sequence state (${next - 1n}) is behind the stored units of this Principal (${fromU64(stored.m)}); refusing to reserve (§9)`,
           );
-        this.#db
+        this.#cached
           .prepare(
             "INSERT INTO actor_sequences (resource_id, principal, last) VALUES (?, ?, ?) ON CONFLICT (resource_id, principal) DO UPDATE SET last = excluded.last",
           )
@@ -1086,7 +1106,7 @@ export class SqliteLfcpStorage implements LfcpStorage {
           );
         if (last >= UINT64_MAX)
           throw new LfcpError("OUT_OF_RANGE", "the Snapshot Sequence space is exhausted (§29)");
-        this.#db
+        this.#cached
           .prepare(
             "INSERT INTO snapshot_sequences (resource_id, epoch, publisher, last) VALUES (?, ?, ?, ?) ON CONFLICT (resource_id, epoch, publisher) DO UPDATE SET last = excluded.last",
           )

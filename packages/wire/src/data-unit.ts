@@ -17,16 +17,24 @@ import {
   dekCommitment,
   deriveActorDataKey,
   encryptDataUnit,
+  type PreparedEd25519Hold,
   type ResourceDEK,
 } from "@openlfcp/crypto";
 import { ABILITY, hasAbility } from "./capability.js";
 import { cborMap, decodeStrict, encode } from "./cbor/index.js";
 import type { ControlState } from "./chain.js";
-import { prepareSignedObject, type Signer, signObject, verifySignedObject } from "./cose.js";
+import {
+  prepareSignedObject,
+  prepareSignedObjects,
+  type Signer,
+  signObject,
+  verifySignedObject,
+} from "./cose.js";
 import { type ControlView, classifyDataUnit } from "./epoch.js";
 import {
   type DataUnitPayload,
   dataUnitPayloadFromCbor,
+  isParsedDataUnit,
   type Parsed,
   parseDataUnit,
 } from "./objects.js";
@@ -353,23 +361,63 @@ type Verified =
   | DataUnitRejected
   | DataUnitEquivocation;
 
+/** The Principal a unit claims as its actor, resolved as step 2 does; undefined if unknown. */
+function actorOf(
+  view: ControlView,
+  p: DataUnitPayload,
+  options: DataUnitCheckOptions,
+): PrincipalDescriptor | undefined {
+  const actor =
+    view.state.principals.get(toHex(p.actor)) ?? options.resolvePrincipal?.(p.actor) ?? undefined;
+  return actor !== undefined && bytesEqual(actor.principalId, p.actor) ? actor : undefined;
+}
+
+/**
+ * Pre-verifies, in parallel, the signatures of units a receive step holds
+ * together (one DATA_BATCH), each against the actor the chain of `view`
+ * describes. The checks that follow (checkDataUnit, receiveDataUnit) still
+ * run unit by unit, in order, and give the same answers; they only use
+ * these. A caller's resolvePrincipal is never called here, so it sees the
+ * same calls as without this step. Never throws; a unit whose actor the
+ * chain does not describe is left to its own check.
+ */
+export async function prepareDataUnits(
+  view: ControlView,
+  units: readonly Parsed<DataUnitPayload>[],
+  hold?: PreparedEd25519Hold,
+): Promise<void> {
+  try {
+    const objects = [];
+    for (const parsed of units) {
+      const signer = actorOf(view, parsed.payload, {});
+      if (signer !== undefined) objects.push({ object: parsed.signed, signer });
+    }
+    await prepareSignedObjects(objects, hold);
+  } catch {
+    // nothing pre-verified: each unit's own check decides.
+  }
+}
+
 /** Steps 1-4 and the equivocation check. */
 async function verifyUnit(
   view: ControlView,
   bytes: Uint8Array,
   seen: SeenUnits,
   options: DataUnitCheckOptions,
+  given?: Parsed<DataUnitPayload>,
 ): Promise<Verified> {
   let parsed: Parsed<DataUnitPayload>;
-  try {
-    parsed = parseDataUnit(bytes);
-  } catch (e) {
-    return rejected("MALFORMED", "MALFORMED_MESSAGE", e instanceof Error ? e.message : String(e));
-  }
+  if (given !== undefined && isParsedDataUnit(given) && bytesEqual(given.signed.bytes, bytes))
+    parsed = given; // these exact bytes, parsed and checked by parseDataUnit
+  else
+    try {
+      parsed = parseDataUnit(bytes);
+    } catch (e) {
+      return rejected("MALFORMED", "MALFORMED_MESSAGE", e instanceof Error ? e.message : String(e));
+    }
   const p = parsed.payload;
-  const actor =
-    view.state.principals.get(toHex(p.actor)) ?? options.resolvePrincipal?.(p.actor) ?? undefined;
-  if (actor === undefined || !bytesEqual(actor.principalId, p.actor))
+  const actor = actorOf(view, p, options);
+  if (actor === undefined)
     return rejected(
       "UNKNOWN_ACTOR",
       "MISSING_DEPENDENCY",
@@ -519,6 +567,12 @@ export interface ReceiveDataUnitOptions<T> extends DataUnitCheckOptions {
   /** The DEK of a Data Epoch, if this client holds it (from a Key Package, LFCP-024). */
   readonly dek: (epoch: DataEpoch) => ResourceDEK | undefined | Promise<ResourceDEK | undefined>;
   readonly profile: DataProfileCodec<T>;
+  /**
+   * parseDataUnit(bytes), when the caller has parsed the bytes already, so
+   * that they are not parsed again; ignored unless it is a parseDataUnit
+   * result for exactly these bytes. It must not have been modified.
+   */
+  readonly parsed?: Parsed<DataUnitPayload>;
 }
 
 /**
@@ -536,7 +590,7 @@ export async function receiveDataUnit<T>(
       "DATA_PROFILE_MISMATCH",
       `the profile codec is for ${options.profile.dataProfile}, the Resource uses ${view.state.dataProfile}`,
     );
-  const v = await verifyUnit(view, bytes, options.seen, options);
+  const v = await verifyUnit(view, bytes, options.seen, options, options.parsed);
   if (v.kind !== "verified") return v;
   const p = v.parsed.payload;
   const unitId = v.unitId;
