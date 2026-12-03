@@ -5,8 +5,13 @@
 
 import * as A from "@automerge/automerge";
 import { describe, expect, it } from "vitest";
-import { changeDecodeCount, checkChange, decodedView } from "../src/admission/framing.js";
-import { ServiceControlReplica } from "../src/service-control/index.js";
+import {
+  changeDecodeCount,
+  checkChange,
+  decodedView,
+  frameChange,
+} from "../src/admission/framing.js";
+import { ServiceControlReplica, serviceControlCodecFor } from "../src/service-control/index.js";
 import { syntheticYear } from "./support/service-control-year.js";
 
 describe("A§3.5 decode once on a cold client of C", () => {
@@ -24,6 +29,26 @@ describe("A§3.5 decode once on a cold client of C", () => {
     cold.creatorsOf("bindings", Object.keys(state.bindings)[0] ?? "");
     cold.requestHistory();
     expect(changeDecodeCount() - before).toBe(year.units.length);
+  });
+
+  it("admits the changes a unit's decode checked without walking them again", () => {
+    const received = year.units.map((u) => ({
+      ...u,
+      bytes: serviceControlCodecFor({ resourceId: year.options.resource, actor: u.signer }).decode(
+        frameChange(u.bytes),
+      ).bytes,
+    }));
+    const before = changeDecodeCount();
+    const { replica, result } = ServiceControlReplica.fromChanges(received, year.options);
+    expect(changeDecodeCount() - before).toBe(0);
+    // The same outcome as bytes no decode checked: those are walked, once each.
+    const raw = ServiceControlReplica.fromChanges(
+      year.units.map((u) => ({ ...u, bytes: u.bytes.slice() })),
+      year.options,
+    );
+    expect(changeDecodeCount() - before).toBe(year.units.length);
+    expect(result).toEqual(raw.result);
+    expect(replica.heads()).toEqual(raw.replica.heads());
   });
 
   it("refuses a unit bound to another signer as before, its actor derived once", () => {

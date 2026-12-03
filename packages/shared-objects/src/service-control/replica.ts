@@ -12,6 +12,7 @@ import {
   type CheckedChange,
   changeDependencyCount,
   checkChange,
+  checkedChange,
   checkSaveHeader,
   frameChange,
   frameSnapshot,
@@ -332,7 +333,8 @@ export class ServiceControlReplica {
     for (const unit of units) {
       let change: CheckedChange | undefined;
       try {
-        change = checkChange(unit.bytes);
+        // A§3.5 (E-030): the change the unit's decode checked is taken as it is, not walked again.
+        change = checkedChange(unit.bytes);
         checkServiceControlUnit(change, unit, this.#options);
         if (!pending.has(change.hash))
           pending.set(change.hash, {
@@ -429,7 +431,7 @@ export class ServiceControlReplica {
     }
     if (bytes === undefined) return null;
     const change = checkChange(bytes);
-    const r = this.receiveChanges([{ ...writer, bytes }]);
+    const r = this.receiveChanges([{ ...writer, bytes: change.bytes }]);
     if (r.admitted.includes(change.hash)) return checkChange(bytes);
     const refused = r.refused.find((x) => x.hash === change.hash);
     if (refused !== undefined && !refused.held)
