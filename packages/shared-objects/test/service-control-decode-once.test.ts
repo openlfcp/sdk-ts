@@ -173,5 +173,27 @@ describe("A§3.5 decode once on a cold client of C", () => {
       expect(replica.requestHistory()).toEqual([]);
     });
 
+    it("reads a byte value apart from the caller's buffer it was checked in", () => {
+      // Node's Buffer: its slice shares the buffer's storage.
+      class SharedSlice extends Uint8Array {
+        override slice(start?: number, end?: number): Uint8Array<ArrayBuffer> {
+          return this.subarray(start, end) as Uint8Array<ArrayBuffer>;
+        }
+      }
+      const bytes = requestBytes(uid(1));
+      const input = new SharedSlice(bytes.length);
+      input.set(bytes);
+      const checked = checkChange(input);
+      input.fill(0);
+      const payload = (replica: ServiceControlReplica) =>
+        Array.from(
+          (replica.requestHistory()[0]?.request.args as { payload?: Uint8Array } | undefined)
+            ?.payload ?? [],
+        );
+      const prechecked = receive({ bytes: checked.bytes, change: checked });
+      expect(payload(receive({ bytes: checked.bytes }))).toEqual([1, 2, 3]);
+      expect(payload(prechecked)).toEqual([1, 2, 3]);
+      expect(payload(prechecked.rebuildWithout([]).replica)).toEqual([1, 2, 3]);
+    });
   });
 });

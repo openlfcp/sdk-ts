@@ -389,7 +389,8 @@ function checkValue(type: number, bytes: Uint8Array): unknown {
     return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getFloat64(0, true);
   }
   if (type === 6) return utf8(bytes, "a string value");
-  return bytes.slice();
+  // A copy of its own: Buffer#slice would share the caller's input.
+  return Uint8Array.from(bytes);
 }
 
 /**
