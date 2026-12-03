@@ -551,6 +551,61 @@ describe("DataUnitApplier.receiveBatch", () => {
     }
   }, 30_000);
 
+  it("lets an aborted batch's answers go while an unrelated applier's batch is open", async () => {
+    const host = "process"; // not named directly: the packages run outside Node too
+    const getBuiltin = (globalThis as Record<string, unknown>)[host] as {
+      getBuiltinModule: (id: string) => { verify: (...args: unknown[]) => unknown };
+    };
+    const nodeCrypto = getBuiltin.getBuiltinModule("node:crypto");
+    const [a, b] = (await units("a", "b")).map((x) => x.bytes);
+    if (a === undefined || b === undefined) throw new Error("units");
+    await applier(textHandler([])).receiveBatch(VIEW, [a]); // detection
+    // 4,097 distinct pool-eligible signatures, none of them an earlier test's.
+    const forged = Array.from({ length: 4097 }, (_, index) => {
+      const bytes = Uint8Array.from(b);
+      bytes[bytes.length - 32] = index & 0xff;
+      bytes[bytes.length - 31] = index >> 8;
+      bytes[bytes.length - 29] = (b[b.length - 29] as number) ^ 1;
+      return bytes;
+    });
+    const oldest = forged[0] as Uint8Array;
+    const unrelated = applier(textHandler([]));
+    let resume = () => {};
+    const wait = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    let start = () => {};
+    const started = new Promise<void>((resolve) => {
+      start = resolve;
+    });
+    const open = unrelated.transaction(async () => {
+      start();
+      await wait;
+    });
+    await started;
+    const other = applier(textHandler([]));
+    const aborted = (units: readonly Uint8Array[]) =>
+      other
+        .transaction(async () => {
+          await other.prepare(VIEW, units);
+          throw new Error("storage failure");
+        })
+        .catch(() => undefined);
+    const spy = vi.spyOn(nodeCrypto, "verify");
+    try {
+      await aborted(forged.slice(0, 4096)); // fills the cache, oldest first
+      await aborted(forged.slice(4096)); // needs room: the oldest is evictable
+      spy.mockClear();
+      await other.prepare(VIEW, [oldest]);
+      const pool = spy.mock.calls.filter((call) => typeof call[4] === "function").length;
+      expect(pool).toBe(1);
+    } finally {
+      spy.mockRestore();
+      resume();
+      await open;
+    }
+  }, 30_000);
+
   it.each([
     ["one unit at a time", () => textHandler([])],
     ["applyBatch", () => batchHandler({ calls: 0, merged: [] })],

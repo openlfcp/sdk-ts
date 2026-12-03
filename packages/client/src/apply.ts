@@ -15,6 +15,7 @@ import {
   decryptDataUnit,
   deriveActorDataKey,
   holdPreparedEd25519,
+  type PreparedEd25519Hold,
   type ResourceDEK,
 } from "@openlfcp/crypto";
 import type {
@@ -377,6 +378,8 @@ export class DataUnitApplier {
   readonly #guard: EngineGuard;
   /** Units quarantined by the crash-loop breaker at this start, not yet reported. */
   #crashed: DataUnitId[] = [];
+  /** The open receive batch's hold on its pre-verified answers (#held). */
+  #hold: PreparedEd25519Hold | undefined;
 
   constructor(options: DataUnitApplierOptions) {
     this.#options = options;
@@ -457,6 +460,7 @@ export class DataUnitApplier {
     return prepareDataUnits(
       view,
       parsed.filter((p) => p !== undefined),
+      this.#hold,
     );
   }
 
@@ -477,14 +481,18 @@ export class DataUnitApplier {
   /**
    * One storage batch that keeps the signatures pre-verified inside it
    * until it ends: a release of held units pre-verifies again, and must not
-   * drop answers the batch's ordered checks have not used yet.
+   * drop answers the batch's ordered checks have not used yet. A nested
+   * call shares the outermost batch's hold, which ends with that batch.
    */
   async #held<T>(call: () => Promise<T>): Promise<T> {
-    const release = holdPreparedEd25519();
+    if (this.#hold !== undefined) return this.#storage.batch(call);
+    const hold = holdPreparedEd25519();
+    this.#hold = hold;
     try {
       return await this.#storage.batch(call);
     } finally {
-      release();
+      this.#hold = undefined;
+      hold.release();
     }
   }
 

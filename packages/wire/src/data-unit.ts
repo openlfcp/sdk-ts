@@ -17,6 +17,7 @@ import {
   dekCommitment,
   deriveActorDataKey,
   encryptDataUnit,
+  type PreparedEd25519Hold,
   type ResourceDEK,
 } from "@openlfcp/crypto";
 import { ABILITY, hasAbility } from "./capability.js";
@@ -383,6 +384,7 @@ function actorOf(
 export async function prepareDataUnits(
   view: ControlView,
   units: readonly Parsed<DataUnitPayload>[],
+  hold?: PreparedEd25519Hold,
 ): Promise<void> {
   try {
     const objects = [];
@@ -390,7 +392,7 @@ export async function prepareDataUnits(
       const signer = actorOf(view, parsed.payload, {});
       if (signer !== undefined) objects.push({ object: parsed.signed, signer });
     }
-    await prepareSignedObjects(objects);
+    await prepareSignedObjects(objects, hold);
   } catch {
     // nothing pre-verified: each unit's own check decides.
   }

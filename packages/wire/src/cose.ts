@@ -7,6 +7,7 @@ import {
   principalId,
 } from "@openlfcp/core";
 import {
+  type PreparedEd25519Hold,
   prepareEd25519Verify,
   prepareEd25519VerifyMany,
   type SigningKeyPair,
@@ -218,10 +219,12 @@ export async function prepareSignedObject(
  * Pre-verifies the signatures of many objects in parallel (Node's crypto
  * thread pool, or WebCrypto), each against the Principal expected to have
  * signed it, so that the `verifySignedObject` calls that follow, in their
- * own order, use those answers. It changes no answer and never throws.
+ * own order, use those answers; `hold` keeps them until it is released.
+ * It changes no answer and never throws.
  */
 export async function prepareSignedObjects(
   objects: readonly { readonly object: SignedObject; readonly signer: PrincipalDescriptor }[],
+  hold?: PreparedEd25519Hold,
 ): Promise<void> {
   try {
     await prepareEd25519VerifyMany(
@@ -232,6 +235,7 @@ export async function prepareSignedObjects(
           message: sigStructureBytes(object.protectedBytes, object.payloadBytes),
           signature: object.signature,
         })),
+      hold,
     );
   } catch {
     // nothing pre-verified: verifySignedObject decides alone.

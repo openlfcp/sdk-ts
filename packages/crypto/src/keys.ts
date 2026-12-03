@@ -290,7 +290,7 @@ function preparingBackend(): Promise<AsyncEd25519Verify | null> {
  * answer when the map is full; a batch drops the oldest answers that are not
  * its own if it would not fit and then keeps every one of its answers,
  * however many, so none is dropped before ordered verification uses it.
- * Neither drops an answer held for an enclosing batch (holdPreparedEd25519).
+ * Neither drops an answer an open hold pins (holdPreparedEd25519).
  */
 const PREPARED_LIMIT = 4096;
 /**
@@ -308,29 +308,53 @@ const answerFor = (id: string, message: Uint8Array) =>
 const preparedId = (publicKey: Uint8Array, signature: Uint8Array) =>
   String.fromCharCode(...publicKey, ...signature);
 /**
- * While a receive batch holds (holdPreparedEd25519), the answers its
- * pre-verifications recorded: a later pre-verification inside the same
- * batch (a release of held units) never drops them to make room.
+ * How many open holds (holdPreparedEd25519) pin each answer: a pinned
+ * answer is never dropped to make room.
  */
-let holds = 0;
-const pinned = new Set<string>();
+const pinCounts = new Map<string, number>();
 
 /**
- * Keeps every answer pre-verified from now until the returned release is
- * called (a DATA_BATCH, with every release of held units it causes), so
- * a nested pre-verification cannot drop one its enclosing batch has not
- * used yet. Holds nest; the last release unpins them, and they become
- * ordinary, evictable answers again.
+ * One receive batch's hold on the answers pre-verified for it (a
+ * DATA_BATCH, with every release of held units it causes): passed to
+ * `prepareEd25519VerifyMany`, it pins that call's answers until `release`.
  */
-export function holdPreparedEd25519(): () => void {
-  holds += 1;
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    holds -= 1;
-    if (holds === 0) pinned.clear();
+export interface PreparedEd25519Hold {
+  /** Unpins this hold's answers; they become ordinary, evictable answers. Idempotent. */
+  release(): void;
+}
+
+/** The answers each open hold pins. */
+const holdIds = new WeakMap<PreparedEd25519Hold, Set<string>>();
+
+function pin(hold: PreparedEd25519Hold | undefined, id: string): void {
+  const ids = hold === undefined ? undefined : holdIds.get(hold);
+  if (ids === undefined || ids.has(id)) return;
+  ids.add(id);
+  pinCounts.set(id, (pinCounts.get(id) ?? 0) + 1);
+}
+
+/**
+ * Opens a hold for one receive batch: answers pre-verified with it are kept
+ * until the returned hold is released (the batch commits or aborts), so a
+ * nested pre-verification of the same batch cannot drop one its ordered
+ * checks have not used yet. Holds of other, unrelated batches pin only
+ * their own answers.
+ */
+export function holdPreparedEd25519(): PreparedEd25519Hold {
+  const hold: PreparedEd25519Hold = {
+    release() {
+      const ids = holdIds.get(hold);
+      if (ids === undefined) return;
+      holdIds.delete(hold);
+      for (const id of ids) {
+        const n = (pinCounts.get(id) ?? 1) - 1;
+        if (n === 0) pinCounts.delete(id);
+        else pinCounts.set(id, n);
+      }
+    },
   };
+  holdIds.set(hold, new Set());
+  return hold;
 }
 
 /**
@@ -425,11 +449,10 @@ async function prepareOne(
     const valid = (await verify(a, m, sig)) === true;
     if (evict && prepared.size >= PREPARED_LIMIT)
       for (const old of prepared.keys())
-        if (!pinned.has(old)) {
+        if (!pinCounts.has(old)) {
           prepared.delete(old);
           break;
         }
-    if (holds > 0) pinned.add(id);
     const again = answerFor(id, m); // a concurrent check of the same input
     if (again !== undefined) again.uses = Math.max(again.uses, uses);
     else prepared.set(id, [...(prepared.get(id) ?? []), { message: m, valid, uses }]);
@@ -471,11 +494,13 @@ export async function prepareEd25519Verify(
  * bytes as many times as they occur in `inputs` (repeating a call over
  * part of the same batch adds no uses), so the callers keep verifying in
  * their own order and every answer, including the first invalid signature, is the same as without
- * this call. Never throws; whatever it cannot pre-verify is left to the
- * synchronous path.
+ * this call. With `hold`, the answers stay pinned until it is released.
+ * Never throws; whatever it cannot pre-verify is left to the synchronous
+ * path.
  */
 export async function prepareEd25519VerifyMany(
   inputs: readonly Ed25519VerifyInput[],
+  hold?: PreparedEd25519Hold,
 ): Promise<void> {
   try {
     if (inputs.length === 0) return;
@@ -505,9 +530,9 @@ export async function prepareEd25519VerifyMany(
     for (const id of occurrences.keys()) if (!prepared.has(id)) fresh += 1;
     for (const id of fresh === 0 ? [] : prepared.keys()) {
       if (prepared.size + fresh <= PREPARED_LIMIT) break;
-      if (!occurrences.has(id) && !pinned.has(id)) prepared.delete(id);
+      if (!occurrences.has(id) && !pinCounts.has(id)) prepared.delete(id);
     }
-    if (holds > 0) for (const id of occurrences.keys()) pinned.add(id);
+    for (const id of occurrences.keys()) pin(hold, id);
     // One check per distinct input: a repeat waits for no second answer.
     const first = new Set<object>();
     await Promise.all(

@@ -31,6 +31,7 @@ export {
   importAgreementKey,
   importSigningKey,
   isValidEd25519PublicKey,
+  type PreparedEd25519Hold,
   prepareEd25519Verify,
   prepareEd25519VerifyMany,
   SigningKeyPair,
