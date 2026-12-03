@@ -27,6 +27,7 @@ export {
   exportSecretKeyBytes,
   generateAgreementKeyPair,
   generateSigningKeyPair,
+  holdPreparedEd25519,
   importAgreementKey,
   importSigningKey,
   isValidEd25519PublicKey,

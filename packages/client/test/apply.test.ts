@@ -508,6 +508,49 @@ describe("DataUnitApplier.receiveBatch", () => {
     }
   }, 30_000);
 
+  it("keeps a wire-size mixed DATA_BATCH's pre-verified answers through a release inside it", async () => {
+    const host = "process"; // not named directly: the packages run outside Node too
+    const getBuiltin = (globalThis as Record<string, unknown>)[host] as {
+      getBuiltinModule: (id: string) => { verify: (...args: unknown[]) => unknown };
+    };
+    const nodeCrypto = getBuiltin.getBuiltinModule("node:crypto");
+    const [a, b, c] = (await units("a", "b", "c")).map((x) => x.bytes);
+    if (a === undefined || b === undefined || c === undefined) throw new Error("units");
+    await applier(textHandler([])).receiveBatch(VIEW, [a]); // detection
+    const mixed = applier(textHandler([]));
+    expect((await mixed.receive(VIEW, b)).kind).toBe("held");
+    // a releases the held b (a nested pre-verification); c is covered; then
+    // 4,096 distinct pool-eligible signatures: 4,098 objects.
+    const tail = Array.from({ length: 4096 }, (_, index) => {
+      const bytes = Uint8Array.from(b);
+      bytes[bytes.length - 32] = index & 0xff;
+      bytes[bytes.length - 31] = index >> 8;
+      bytes[bytes.length - 30] = (b[b.length - 30] as number) ^ 1; // never b itself
+      return bytes;
+    });
+    const batch = [a, c, ...tail];
+    const hex = (bytes: Uint8Array) =>
+      Array.from(bytes, (x) => x.toString(16).padStart(2, "0")).join("");
+    const spy = vi.spyOn(nodeCrypto, "verify");
+    spy.mockClear();
+    try {
+      await mixed.transaction(async () => {
+        await mixed.prepare(VIEW, batch);
+        const [first] = await mixed.receiveBatch(VIEW, [a]);
+        expect(first).toMatchObject({ kind: "applied", released: [{ kind: "applied" }] });
+        await mixed.acceptCovered(VIEW, c);
+        await mixed.receiveBatch(VIEW, tail);
+      });
+      const pool = spy.mock.calls.filter((call) => typeof call[4] === "function");
+      expect(spy.mock.calls.length - pool.length).toBe(0);
+      // Each signature (the batch's 4,098 and the released b) goes to the pool once.
+      const checked = new Set(pool.map((call) => hex(call[3] as Uint8Array)));
+      expect({ pool: pool.length, distinct: checked.size }).toEqual({ pool: 4099, distinct: 4099 });
+    } finally {
+      spy.mockRestore();
+    }
+  }, 30_000);
+
   it.each([
     ["one unit at a time", () => textHandler([])],
     ["applyBatch", () => batchHandler({ calls: 0, merged: [] })],

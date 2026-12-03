@@ -11,7 +11,12 @@ import {
   type ResourceId,
   toHex,
 } from "@openlfcp/core";
-import { decryptDataUnit, deriveActorDataKey, type ResourceDEK } from "@openlfcp/crypto";
+import {
+  decryptDataUnit,
+  deriveActorDataKey,
+  holdPreparedEd25519,
+  type ResourceDEK,
+} from "@openlfcp/crypto";
 import type {
   DataUnitRow,
   DataUnitStatus,
@@ -432,7 +437,7 @@ export class DataUnitApplier {
    * a Data Unit: received content is applied, not re-sent as local work.
    */
   receive(view: ControlView, bytes: Uint8Array): Promise<ApplyOutcome> {
-    return this.#storage.batch(() => this.#receive(view, bytes, this.#parse(bytes)));
+    return this.#held(() => this.#receive(view, bytes, this.#parse(bytes)));
   }
 
   /**
@@ -466,7 +471,21 @@ export class DataUnitApplier {
    * to run concurrently on one applier.
    */
   transaction<T>(call: () => Promise<T>): Promise<T> {
-    return this.#storage.batch(call);
+    return this.#held(call);
+  }
+
+  /**
+   * One storage batch that keeps the signatures pre-verified inside it
+   * until it ends: a release of held units pre-verifies again, and must not
+   * drop answers the batch's ordered checks have not used yet.
+   */
+  async #held<T>(call: () => Promise<T>): Promise<T> {
+    const release = holdPreparedEd25519();
+    try {
+      return await this.#storage.batch(call);
+    } finally {
+      release();
+    }
   }
 
   async #receive(
@@ -500,7 +519,7 @@ export class DataUnitApplier {
    * applied, so its exclusion sees them.
    */
   receiveBatch(view: ControlView, units: readonly Uint8Array[]): Promise<ApplyOutcome[]> {
-    return this.#storage.batch(() => this.#receiveRun(view, units));
+    return this.#held(() => this.#receiveRun(view, units));
   }
 
   async #receiveRun(view: ControlView, units: readonly Uint8Array[]): Promise<ApplyOutcome[]> {
@@ -1096,7 +1115,7 @@ export class DataUnitApplier {
    * authorized Snapshot and was never received. A replay is a duplicate.
    */
   acceptCovered(view: ControlView, bytes: Uint8Array): Promise<ApplyOutcome> {
-    return this.#storage.batch(() => this.#acceptCovered(view, bytes));
+    return this.#held(() => this.#acceptCovered(view, bytes));
   }
 
   async #acceptCovered(view: ControlView, bytes: Uint8Array): Promise<ApplyOutcome> {

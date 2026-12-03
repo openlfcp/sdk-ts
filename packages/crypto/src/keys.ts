@@ -290,6 +290,7 @@ function preparingBackend(): Promise<AsyncEd25519Verify | null> {
  * answer when the map is full; a batch drops the oldest answers that are not
  * its own if it would not fit and then keeps every one of its answers,
  * however many, so none is dropped before ordered verification uses it.
+ * Neither drops an answer held for an enclosing batch (holdPreparedEd25519).
  */
 const PREPARED_LIMIT = 4096;
 /**
@@ -306,6 +307,31 @@ const answerFor = (id: string, message: Uint8Array) =>
   prepared.get(id)?.find((x) => bytesEqual(x.message, message));
 const preparedId = (publicKey: Uint8Array, signature: Uint8Array) =>
   String.fromCharCode(...publicKey, ...signature);
+/**
+ * While a receive batch holds (holdPreparedEd25519), the answers its
+ * pre-verifications recorded: a later pre-verification inside the same
+ * batch (a release of held units) never drops them to make room.
+ */
+let holds = 0;
+const pinned = new Set<string>();
+
+/**
+ * Keeps every answer pre-verified from now until the returned release is
+ * called (a DATA_BATCH, with every release of held units it causes), so
+ * a nested pre-verification cannot drop one its enclosing batch has not
+ * used yet. Holds nest; the last release unpins them, and they become
+ * ordinary, evictable answers again.
+ */
+export function holdPreparedEd25519(): () => void {
+  holds += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    holds -= 1;
+    if (holds === 0) pinned.clear();
+  };
+}
 
 /**
  * Test hook (not exported from the package index): replaces the native
@@ -397,10 +423,13 @@ async function prepareOne(
     }
     const m = Uint8Array.from(message);
     const valid = (await verify(a, m, sig)) === true;
-    if (evict && prepared.size >= PREPARED_LIMIT) {
-      const oldest = prepared.keys().next();
-      if (oldest.done !== true) prepared.delete(oldest.value);
-    }
+    if (evict && prepared.size >= PREPARED_LIMIT)
+      for (const old of prepared.keys())
+        if (!pinned.has(old)) {
+          prepared.delete(old);
+          break;
+        }
+    if (holds > 0) pinned.add(id);
     const again = answerFor(id, m); // a concurrent check of the same input
     if (again !== undefined) again.uses = Math.max(again.uses, uses);
     else prepared.set(id, [...(prepared.get(id) ?? []), { message: m, valid, uses }]);
@@ -469,14 +498,16 @@ export async function prepareEd25519VerifyMany(
       group.count += 1;
       return group;
     });
-    // Make room by dropping the oldest answers that are not this batch's own,
-    // so a second pass over part of a batch keeps the answers of the rest.
+    // Make room by dropping the oldest answers that are not this batch's own
+    // nor held for an enclosing batch, so a second pass over part of a batch
+    // keeps the answers of the rest.
     let fresh = 0;
     for (const id of occurrences.keys()) if (!prepared.has(id)) fresh += 1;
     for (const id of fresh === 0 ? [] : prepared.keys()) {
       if (prepared.size + fresh <= PREPARED_LIMIT) break;
-      if (!occurrences.has(id)) prepared.delete(id);
+      if (!occurrences.has(id) && !pinned.has(id)) prepared.delete(id);
     }
+    if (holds > 0) for (const id of occurrences.keys()) pinned.add(id);
     // One check per distinct input: a repeat waits for no second answer.
     const first = new Set<object>();
     await Promise.all(
