@@ -23,6 +23,7 @@ import {
   readApproval,
   readServiceControlRequest,
   SERVICE_CONTROL_DIAGNOSTIC_ORDER,
+  type ServiceControlDiagnostic,
 } from "./schema.js";
 import { type ShadowChange, ShadowDoc, ShadowUnsupported } from "./shadow.js";
 import {
@@ -616,7 +617,8 @@ export class ServiceControlAdmission {
       const v = key === undefined ? post.get("_root", top) : post.get(container(top), key);
       if (v === undefined) continue;
       // §5, the size limit of §4 included.
-      for (const d of entryDiagnostics(post, top, key, v, this.#resource)) found.add(d);
+      // Added to `found` as they are found (the §5 diagnostics are a part of §4's).
+      entryDiagnostics(post, top, key, v, this.#resource, found as Set<ServiceControlDiagnostic>);
     }
     if ([...created].some((k) => k.startsWith("requests/"))) {
       const requests = container("requests");

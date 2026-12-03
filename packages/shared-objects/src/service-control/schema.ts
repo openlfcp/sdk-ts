@@ -152,6 +152,9 @@ const SCHEMA: Readonly<Record<string, FieldType>> = {
 
 const UUID_KEYED = new Set(["pairing", "questions", "requests", "answers", "cancels", "events"]);
 
+/** A valid object's reading: one shared empty list, none built per object. */
+const NO_DIAGNOSTICS: readonly ServiceControlDiagnostic[] = Object.freeze([]);
+
 function checkValue(
   reader: ScReader,
   type: FieldType,
@@ -164,7 +167,7 @@ function checkValue(
     const own = reader.memo(type, String(v[1]), () => {
       const f = new Set<ServiceControlDiagnostic>();
       checkObject(reader, type, v, f);
-      return [...f];
+      return f.size === 0 ? NO_DIAGNOSTICS : [...f];
     });
     for (const d of own) found.add(d);
     return;
@@ -228,7 +231,8 @@ function checkObject(
  * `status` and `lifecycle` (key undefined), its size of §4 included. Nested
  * fields are read by their projection; other conflicts are §5 rule 3's
  * (validateServiceControl), not this function's. `resource` is C's
- * ResourceRef (a base approval names it).
+ * ResourceRef (a base approval names it). The diagnostics are added to
+ * `found` when it is given (admission's own set) and returned in it.
  */
 export function entryDiagnostics(
   reader: ScReader,
@@ -236,8 +240,8 @@ export function entryDiagnostics(
   key: string | undefined,
   v: ScValue | undefined,
   resource: string,
+  found: Set<ServiceControlDiagnostic> = new Set(),
 ): Set<ServiceControlDiagnostic> {
-  const found = new Set<ServiceControlDiagnostic>();
   const schema = SCHEMA[container];
   if (schema === undefined || v === undefined) return found;
   // §5 rule 1: an empty service, status or lifecycle means "not reported yet".
