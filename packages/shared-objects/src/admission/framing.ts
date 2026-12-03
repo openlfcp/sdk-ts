@@ -95,16 +95,23 @@ export function checkChange(bytes: Uint8Array): CheckedChange {
 }
 
 /**
- * A§3.5 (E-030): checkChange of `bytes`, done once. `checked`, the change
- * checkChange returned for these very bytes (CheckedChange.bytes, its own
- * copy, which no one writes to), is returned as it is, without walking the
- * bytes again: a receiver that decoded a Data Unit (unframeChange) hands
- * it on to admission. Any other bytes are checked.
+ * A§3.5 (E-030): checkChange of `bytes`, done once. When `checked` is the
+ * change checkChange returned for these very bytes (CheckedChange.bytes), a
+ * receiver that decoded a Data Unit (unframeChange) hands it on to admission
+ * and the bytes are not walked again. The change returned holds its own copy
+ * of the bytes, which the caller cannot write to, tied to the checked
+ * metadata by its hash; bytes changed since they were checked, and any other
+ * bytes, are checked anew.
  */
 export function checkedChange(bytes: Uint8Array, checked?: CheckedChange): CheckedChange {
-  return checked !== undefined && checked.bytes === bytes && CHECKED.has(checked)
-    ? checked
-    : checkChange(bytes);
+  if (checked === undefined || checked.bytes !== bytes || !CHECKED.has(checked))
+    return checkChange(bytes);
+  const own = Uint8Array.from(bytes);
+  if (refusedChangeHash(own) !== checked.hash) return checkChange(own);
+  const copy: CheckedChange = Object.freeze({ ...checked, bytes: own });
+  PARSED.set(copy, PARSED.get(checked) as ParsedChange);
+  CHECKED.add(copy);
+  return copy;
 }
 
 /**

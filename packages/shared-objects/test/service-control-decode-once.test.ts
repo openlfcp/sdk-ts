@@ -71,6 +71,30 @@ describe("A§3.5 decode once on a cold client of C", () => {
     }
   });
 
+  it("keeps its own bytes of a checked change: the caller's buffer may change", () => {
+    const [unit] = year.units;
+    if (unit === undefined) throw new Error("a unit");
+    const after = checkChange(unit.bytes);
+    const before = checkChange(unit.bytes);
+    // Cleared after admission: the history rebuilds from the bytes it kept.
+    const { replica } = ServiceControlReplica.fromChanges(
+      [{ ...unit, bytes: after.bytes, change: after }],
+      year.options,
+    );
+    after.bytes.fill(0);
+    const rebuilt = replica.rebuildWithout([]).result;
+    expect(rebuilt.refused).toEqual([]);
+    expect(rebuilt.admitted).toEqual([after.hash]);
+    // Cleared before admission: no longer the bytes checked, so they are checked again.
+    before.bytes.fill(0);
+    const { result } = ServiceControlReplica.fromChanges(
+      [{ ...unit, bytes: before.bytes, change: before }],
+      year.options,
+    );
+    expect(result.admitted).toEqual([]);
+    expect(result.refused.map((r) => r.diagnostic)).toEqual(["INVALID_AUTOMERGE_BYTES"]);
+  });
+
   it("refuses a unit bound to another signer as before, its actor derived once", () => {
     const root = year.options.root;
     const other = year.units.find((u) => u.signer.some((b, k) => b !== root[k]));
