@@ -1140,9 +1140,13 @@ export class DataUnitApplier {
       actorSequence(2n ** 64n - 1n),
     );
     const released: ApplyOutcome[] = [];
+    const heldAbove = next
+      .filter((u) => u.status === "held")
+      .map((held) => ({ held, parsed: parseDataUnit(held.bytes) }));
+    await this.#prepareReleases(view, [toHex(c.unitId)], heldAbove);
     // Only a held unit whose previous names the unit just accepted can link now.
-    for (const held of next.filter((u) => u.status === "held")) {
-      const previous = parseDataUnit(held.bytes).payload.prevDataUnitId;
+    for (const { held, parsed } of heldAbove) {
+      const previous = parsed.payload.prevDataUnitId;
       if (previous === null || !bytesEqual(previous, c.unitId)) continue;
       // A retry above may already have released it.
       if ((await this.#storage.dataUnits.get(held.unitId))?.status !== "held") continue;

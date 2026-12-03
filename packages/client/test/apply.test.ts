@@ -431,6 +431,36 @@ describe("DataUnitApplier.receiveBatch", () => {
     ).toEqual(want);
   });
 
+  it("releases held units above a Snapshot-covered unit with no synchronous signature check", async () => {
+    const host = "process"; // not named directly: the packages run outside Node too
+    const getBuiltin = (globalThis as Record<string, unknown>)[host] as {
+      getBuiltinModule: (id: string) => { verify: (...args: unknown[]) => unknown };
+    };
+    const nodeCrypto = getBuiltin.getBuiltinModule("node:crypto");
+    const [u1, u2, u3] = (await units("a", "b", "c")).map((x) => x.bytes);
+    if (u1 === undefined || u2 === undefined || u3 === undefined) throw new Error("units");
+    await applier(textHandler([])).receiveBatch(VIEW, [u1]); // detection
+    const spy = vi.spyOn(nodeCrypto, "verify");
+    spy.mockClear();
+    try {
+      // A DATA_BATCH [u3, u2, u1] with u1 covered, as SyncClient.#onUnits runs it.
+      const a = applier(textHandler([]));
+      const { held, covered } = await a.transaction(async () => {
+        await a.prepare(VIEW, [u3, u2, u1]);
+        return {
+          held: await a.receiveBatch(VIEW, [u3, u2]),
+          covered: await a.acceptCovered(VIEW, u1),
+        };
+      });
+      expect(held.map((o) => o.kind)).toEqual(["held", "held"]);
+      expect(covered).toMatchObject({ kind: "covered", released: [{ kind: "applied" }] });
+      const pool = spy.mock.calls.filter((c) => typeof c[4] === "function").length;
+      expect(spy.mock.calls.length - pool).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("keeps a wire-size mixed DATA_BATCH's pre-verified answers past a noncanonical signature", async () => {
     const host = "process"; // not named directly: the packages run outside Node too
     const getBuiltin = (globalThis as Record<string, unknown>)[host] as {
