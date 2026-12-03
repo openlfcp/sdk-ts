@@ -152,19 +152,36 @@ const SCHEMA: Readonly<Record<string, FieldType>> = {
 
 const UUID_KEYED = new Set(["pairing", "questions", "requests", "answers", "cancels", "events"]);
 
+/** A valid object's reading: one shared empty list, none built per object. */
+const NO_DIAGNOSTICS: readonly ServiceControlDiagnostic[] = Object.freeze([]);
+
+/** Where checkObject adds the diagnostics it finds. */
+interface DiagnosticSink {
+  add(d: ServiceControlDiagnostic): unknown;
+}
+
+/** A§3.5 (E-030): an object's own diagnostics, their set built at the first one found. */
+class ObjectDiagnostics implements DiagnosticSink {
+  found: Set<ServiceControlDiagnostic> | undefined;
+  add(d: ServiceControlDiagnostic): void {
+    if (this.found === undefined) this.found = new Set();
+    this.found.add(d);
+  }
+}
+
 function checkValue(
   reader: ScReader,
   type: FieldType,
   v: ScValue | undefined,
-  found: Set<ServiceControlDiagnostic>,
+  found: DiagnosticSink,
 ): void {
   if (v === undefined) return;
   if (typeof type !== "string" && !("enum" in type) && isObject(v)) {
     // An object is checked again only when it or something below it changed (ScReader.memo).
     const own = reader.memo(type, String(v[1]), () => {
-      const f = new Set<ServiceControlDiagnostic>();
+      const f = new ObjectDiagnostics();
       checkObject(reader, type, v, f);
-      return [...f];
+      return f.found === undefined ? NO_DIAGNOSTICS : [...f.found];
     });
     for (const d of own) found.add(d);
     return;
@@ -172,12 +189,7 @@ function checkValue(
   checkObject(reader, type, v, found);
 }
 
-function checkObject(
-  reader: ScReader,
-  type: FieldType,
-  v: ScValue,
-  found: Set<ServiceControlDiagnostic>,
-): void {
+function checkObject(reader: ScReader, type: FieldType, v: ScValue, found: DiagnosticSink): void {
   if (typeof type === "string") {
     if (type === "u") return void (isUint(v) || found.add("INVALID_FIELD_TYPE"));
     if (type === "b") return void (v[0] === "boolean" || found.add("INVALID_FIELD_TYPE"));
@@ -228,7 +240,8 @@ function checkObject(
  * `status` and `lifecycle` (key undefined), its size of §4 included. Nested
  * fields are read by their projection; other conflicts are §5 rule 3's
  * (validateServiceControl), not this function's. `resource` is C's
- * ResourceRef (a base approval names it).
+ * ResourceRef (a base approval names it). The diagnostics are added to
+ * `found` when it is given (admission's own set) and returned in it.
  */
 export function entryDiagnostics(
   reader: ScReader,
@@ -236,8 +249,8 @@ export function entryDiagnostics(
   key: string | undefined,
   v: ScValue | undefined,
   resource: string,
+  found: Set<ServiceControlDiagnostic> = new Set(),
 ): Set<ServiceControlDiagnostic> {
-  const found = new Set<ServiceControlDiagnostic>();
   const schema = SCHEMA[container];
   if (schema === undefined || v === undefined) return found;
   // §5 rule 1: an empty service, status or lifecycle means "not reported yet".
@@ -402,10 +415,11 @@ function tableEntry(
   name: string,
   key: string,
   resource: string,
+  checked = false,
 ): ScValue | ServiceControlDiagnostic {
   const all = reader.all(id, key);
   const v = reader.get(id, key) as ScValue;
-  const d = firstDiagnostic(entryDiagnostics(reader, name, key, v, resource));
+  const d = checked ? undefined : firstDiagnostic(entryDiagnostics(reader, name, key, v, resource));
   if (d !== undefined) return d;
   if (HUMAN_ENTRIES.has(name) && (all.length > 1 || conflicted(reader, v)))
     return "INVALID_FIELD_TYPE";
@@ -416,16 +430,19 @@ function tableEntry(
  * `validateServiceControl(…).requests[rid]` on the state `reader` reads, for
  * a state whose root is valid (every state after an admitted change: §4
  * refuses every operation on the root, SC1/SC2): the request §5 reads, or
- * undefined when it is absent or invalid.
+ * undefined when it is absent or invalid. `checked`: the caller has found
+ * no §5 diagnostic of the entry on this state (admission, A§3.5): only the
+ * conflict check of a human entry is left.
  */
 export function readServiceControlRequest(
   reader: ScReader,
   requests: string,
   rid: string,
   resource: string,
+  checked = false,
 ): ServiceControlRequest | undefined {
   if (reader.get(requests, rid) === undefined) return undefined;
-  const entry = tableEntry(reader, requests, "requests", rid, resource);
+  const entry = tableEntry(reader, requests, "requests", rid, resource, checked);
   return typeof entry === "string"
     ? undefined
     : (Object.freeze(reader.plain(entry)) as ServiceControlRequest);

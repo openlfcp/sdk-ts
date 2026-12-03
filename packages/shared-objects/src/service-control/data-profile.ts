@@ -251,6 +251,7 @@ export class ServiceControlDataProfile {
         actorSeq: unit.seq,
         signerClass: this.#options.signerClassOf(unit),
         bytes: value.bytes,
+        change: value,
       });
     }
     return this.#settle(this.#replica.receiveChanges(offered), "remote");

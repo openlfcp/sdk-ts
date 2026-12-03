@@ -90,7 +90,28 @@ export function checkChange(bytes: Uint8Array): CheckedChange {
     beginsWithAuthor: parsed.beginsWithAuthor,
   });
   PARSED.set(checked, parsed);
+  CHECKED.add(checked);
   return checked;
+}
+
+/**
+ * A§3.5 (E-030): checkChange of `bytes`, done once. When `checked` is the
+ * change checkChange returned for these very bytes (CheckedChange.bytes), a
+ * receiver that decoded a Data Unit (unframeChange) hands it on to admission
+ * and the bytes are not walked again. The change returned holds its own copy
+ * of the bytes, which the caller cannot write to, tied to the checked
+ * metadata by its hash; bytes changed since they were checked, and any other
+ * bytes, are checked anew.
+ */
+export function checkedChange(bytes: Uint8Array, checked?: CheckedChange): CheckedChange {
+  if (checked === undefined || checked.bytes !== bytes || !CHECKED.has(checked))
+    return checkChange(bytes);
+  const own = Uint8Array.from(bytes);
+  if (refusedChangeHash(own) !== checked.hash) return checkChange(own);
+  const copy: CheckedChange = Object.freeze({ ...checked, bytes: own });
+  PARSED.set(copy, PARSED.get(checked) as ParsedChange);
+  CHECKED.add(copy);
+  return copy;
 }
 
 /**
@@ -193,6 +214,12 @@ export function changeDependencyCount(bytes: Uint8Array): number | undefined {
   }
   return undefined;
 }
+
+/**
+ * The changes checkChange returned. Only marked: a change's parsed operations
+ * live no longer than the change, though its bytes are kept (an admitted history).
+ */
+const CHECKED = new WeakSet<CheckedChange>();
 
 /** The operations checkChange read from the bytes (§11.3), for the references of §11.4. */
 const PARSED = new WeakMap<CheckedChange, ParsedChange>();
