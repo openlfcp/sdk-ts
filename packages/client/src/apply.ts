@@ -716,10 +716,14 @@ export class DataUnitApplier {
     const byPrevious = new Map(staged.map(({ index, r }) => [toHex(r.unitId), index]));
     const held = await this.#storage.dataUnits.withStatus(view.state.resourceId, "held");
     const releasedFor = new Map<number, ApplyOutcome[]>();
-    for (const h of held) {
-      const previous = parseDataUnit(h.bytes).payload.prevDataUnitId;
+    const heldParsed = held.map((h) => ({ h, parsed: parseDataUnit(h.bytes) }));
+    const candidates = heldParsed.flatMap(({ h, parsed }) => {
+      const previous = parsed.payload.prevDataUnitId;
       const owner = previous === null ? undefined : byPrevious.get(toHex(previous));
-      if (owner === undefined) continue;
+      return owner === undefined ? [] : [{ h, parsed, owner }];
+    });
+    await this.#prepareReleases(view, [...byPrevious.keys()], heldParsed);
+    for (const { h, owner } of candidates) {
       if ((await this.#storage.dataUnits.get(h.unitId))?.status !== "held") continue;
       releasedFor.set(owner, [
         ...(releasedFor.get(owner) ?? []),
@@ -734,6 +738,36 @@ export class DataUnitApplier {
         Object.freeze({ ...outcome, released: Object.freeze([...outcome.released, ...extra]) }),
       ];
     });
+  }
+
+  /**
+   * Before held units are released (received again, in order): their
+   * signatures were checked, and the pre-verified answers used, when they
+   * were held. Checks every held unit linked above `roots` (transitively)
+   * again together, in parallel, so the ordered checks of the release use
+   * those answers. Changes no outcome.
+   */
+  async #prepareReleases(
+    view: ControlView,
+    roots: readonly string[],
+    held: readonly { readonly parsed: Parsed<DataUnitPayload> }[],
+  ): Promise<void> {
+    const above = new Map<string, Parsed<DataUnitPayload>[]>();
+    for (const { parsed } of held) {
+      const previous = parsed.payload.prevDataUnitId;
+      if (previous === null) continue;
+      const list = above.get(toHex(previous));
+      if (list === undefined) above.set(toHex(previous), [parsed]);
+      else list.push(parsed);
+    }
+    const chain: Parsed<DataUnitPayload>[] = [];
+    const queue = [...roots];
+    for (let id = queue.pop(); id !== undefined; id = queue.pop())
+      for (const parsed of above.get(id) ?? []) {
+        chain.push(parsed);
+        queue.push(toHex(parsed.signed.id));
+      }
+    if (chain.length > 0) await this.#prepare(view, chain);
   }
 
   /** An accepted unit the profile refused: never merged. */
@@ -798,9 +832,13 @@ export class DataUnitApplier {
         )
       : [];
     const released: ApplyOutcome[] = [];
+    const heldAbove = next
+      .filter((u) => u.status === "held")
+      .map((held) => ({ held, parsed: parseDataUnit(held.bytes) }));
+    await this.#prepareReleases(view, [toHex(r.unitId)], heldAbove);
     // Only a held unit whose previous names the unit just accepted can link now.
-    for (const held of next.filter((u) => u.status === "held")) {
-      const previous = parseDataUnit(held.bytes).payload.prevDataUnitId;
+    for (const { held, parsed } of heldAbove) {
+      const previous = parsed.payload.prevDataUnitId;
       if (previous === null || !bytesEqual(previous, r.unitId)) continue;
       // A retry above may already have released it.
       if ((await this.#storage.dataUnits.get(held.unitId))?.status !== "held") continue;

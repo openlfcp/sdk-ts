@@ -478,6 +478,47 @@ describe("DataUnitApplier.receiveBatch", () => {
     }
   }, 30_000);
 
+  it.each([
+    ["one unit at a time", () => textHandler([])],
+    ["applyBatch", () => batchHandler({ calls: 0, merged: [] })],
+  ])(
+    "releases a reverse-ordered chain with no synchronous signature check (%s)",
+    async (_, handler) => {
+      const host = "process"; // not named directly: the packages run outside Node too
+      const getBuiltin = (globalThis as Record<string, unknown>)[host] as {
+        getBuiltinModule: (id: string) => { verify: (...args: unknown[]) => unknown };
+      };
+      const nodeCrypto = getBuiltin.getBuiltinModule("node:crypto");
+      const chain = await units(...Array.from({ length: 16 }, (_, i) => `v${i}`));
+      await applier(handler()).receiveBatch(
+        VIEW,
+        chain.slice(0, 1).map((x) => x.bytes),
+      ); // detection
+      const spy = vi.spyOn(nodeCrypto, "verify");
+      spy.mockClear();
+      try {
+        const outcomes = await applier(handler()).receiveBatch(
+          VIEW,
+          chain.map((x) => x.bytes).reverse(),
+        );
+        const pool = spy.mock.calls.filter((c) => typeof c[4] === "function").length;
+        expect(spy.mock.calls.length - pool).toBe(0);
+        expect(outcomes.map((o) => o.kind)).toEqual([...Array(15).fill("held"), "applied"]);
+        // The first unit releases the next, which releases the one above it, and so on.
+        let released = outcomes[15] as {
+          released?: readonly { kind: string; released?: unknown }[];
+        };
+        for (let depth = 0; depth < 15; depth += 1) {
+          expect(released.released).toHaveLength(1);
+          released = released.released?.[0] as typeof released;
+          expect(released).toMatchObject({ kind: "applied" });
+        }
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
+
   it("falls back to one unit at a time without applyBatch, or when it throws", async () => {
     const plain: string[] = [];
     const u = await units("a", "boom", "b");
