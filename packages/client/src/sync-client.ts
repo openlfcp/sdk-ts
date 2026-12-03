@@ -2564,13 +2564,12 @@ export class SyncClient {
     // One storage transaction for the whole DATA_BATCH (E-030l): nothing below
     // reports or advertises its units before it is durable.
     await ctx.binding.applier.transaction(async () => {
-      const covered = units.map((bytes) => {
+      const seqs = units.map((bytes) => {
         try {
           const p = parseDataUnit(bytes).payload;
-          ctx.received = addSequence(ctx.received, p.actor, p.actorSeq);
-          return hasSequence(ctx.covered, p.actor, p.actorSeq);
+          return { actor: p.actor, seq: p.actorSeq };
         } catch {
-          return false; // malformed: the applier reports it
+          return null; // malformed: the applier reports it
         }
       });
       // Every signature of the DATA_BATCH, covered (acceptCovered) or not
@@ -2578,7 +2577,11 @@ export class SyncClient {
       // use these answers, and receiveBatch finds its own already there.
       await ctx.binding.applier.prepare(view, units);
       for (const [i, bytes] of units.entries()) {
-        if (!covered[i]) {
+        // A unit counts toward the round only once the ordered pass reaches
+        // it: a failure earlier in the batch leaves the rest unreceived.
+        const s = seqs[i];
+        if (s) ctx.received = addSequence(ctx.received, s.actor, s.seq);
+        if (!s || !hasSequence(ctx.covered, s.actor, s.seq)) {
           run.push(bytes);
           continue;
         }

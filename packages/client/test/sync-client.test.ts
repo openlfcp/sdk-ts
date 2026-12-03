@@ -656,6 +656,78 @@ describe("SyncClient (LFCP-039a) on a fake server", () => {
     expect(owner.sync.resourceState(chain.R)).toBe("LIVE");
   });
 
+  it("does not count a DATA_BATCH's unprocessed suffix toward the data round (E-030p2)", async () => {
+    const server = new FakeServer();
+    const clock = { t: 0 };
+    const chain = chainFor(210);
+    const owner = client(OWNER, server, clock);
+    await ownerState(owner, chain);
+    const v = chain.view();
+    const remote = new InMemoryLfcpStorage();
+    const base = { view: v, controlHead: v.state.head, actor: OWNER.signer, dek: DEK0 };
+    const u: Uint8Array[] = [];
+    let previousUnitId: DataUnitId | null = null;
+    for (const value of ["one", "two", "three", "four"]) {
+      const q: { bytes: Uint8Array; unitId: DataUnitId } = await createQueuedDataUnit(remote, {
+        ...base,
+        profile: TEXT,
+        previousUnitId,
+        value,
+      });
+      u.push(q.bytes);
+      previousUnitId = q.unitId;
+    }
+    const [u1, u2, u3, u4] = u as [Uint8Array, Uint8Array, Uint8Array, Uint8Array];
+    const covered = [{ principalId: OWNER.signer.descriptor.principalId, contiguous: 1n }];
+    const snapshot = await createSnapshot({
+      ...base,
+      publisher: OWNER.signer,
+      frontier: covered,
+      profile: TEXT,
+      value: "snap",
+      sequences: new InMemorySnapshotSequenceReservation(),
+    });
+    hostOf(server, chain, u);
+    const answer = server.onMessage;
+    server.onMessage = (m, sv) => {
+      if (m.type === "RESOURCE_OPEN") {
+        sv.reply(m, "RESOURCE_OPENED", {
+          resourceId: chain.R,
+          heads: [{ seq: v.state.seq, recordId: v.state.head }],
+          haves: [{ principalId: OWNER.signer.descriptor.principalId, contiguous: 4n }],
+          snapshot: { snapshotId: snapshot.snapshotId, dataEpoch: 0n, frontier: covered },
+        });
+        return [];
+      }
+      if (m.type === "SNAPSHOT_GET") {
+        sv.reply(m, "SNAPSHOT", { resourceId: chain.R, snapshot: snapshot.bytes });
+        return [];
+      }
+      if (m.type === "DATA_GET") {
+        // The first uncovered run fails before the covered u1; an empty
+        // DATA_BATCH follows.
+        sv.reply(m, "DATA_BATCH", { resourceId: chain.R, objects: [u2, u1, u3, u4] });
+        sv.push(createMessage("DATA_BATCH", { resourceId: chain.R, objects: [] }));
+        return [];
+      }
+      return answer(m, sv);
+    };
+    const binding = owner.binding(chain.R);
+    binding.applier.receiveBatch = async () => {
+      throw new Error("temporary storage failure");
+    };
+    owner.sync.open({
+      ...binding,
+      snapshot: { codec: TEXT, load: () => undefined, current: () => "" },
+    } as never);
+    owner.sync.start();
+    await settle(300);
+    await owner.sync.idle();
+    expect(owner.merged).toEqual([]);
+    // u1, u3 and u4 were never processed: the round stays open.
+    expect(owner.sync.resourceState(chain.R)).toBe("DATA_SYNC");
+  });
+
   it("judges the data round once after draining queued DATA_BATCHes (E-030p2 F4)", async () => {
     const server = new FakeServer();
     const clock = { t: 0 };
