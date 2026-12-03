@@ -643,8 +643,9 @@ export class ServiceControlAdmission {
       if (op.obj === requests && op.action.startsWith("make") && typeof op.key === "string") {
         const made = this.requestCreations.get(op.key) ?? [];
         // Frozen whole: requestHistory() hands this same value to every caller.
+        // The entry was touched and found valid above (§5), on this same state.
         const request = deepFreeze(
-          readServiceControlRequest(post, requests, op.key, this.#resource),
+          readServiceControlRequest(post, requests, op.key, this.#resource, true),
         );
         made.push({ hash: change.hash, request });
         this.requestCreations.set(op.key, made);
