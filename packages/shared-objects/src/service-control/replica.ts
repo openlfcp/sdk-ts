@@ -60,6 +60,12 @@ import { applyServiceControlIntent, type ServiceControlIntent } from "./write.js
 /** Wire authorization, decryption and the signer's class at control_ref happen before this boundary. */
 export interface ServiceControlUnit extends ServiceControlWriter {
   readonly bytes: Uint8Array;
+  /**
+   * A§3.5 (E-030): the change checkChange returned for `bytes`, when the
+   * caller has it (the unit's decode): admission takes it without checking
+   * the bytes again. Not kept with the unit.
+   */
+  readonly change?: CheckedChange;
 }
 
 /** One value `requests[rid]` held in C's admitted history (ServiceControlReplica.requestHistory). */
@@ -334,12 +340,13 @@ export class ServiceControlReplica {
       let change: CheckedChange | undefined;
       try {
         // A§3.5 (E-030): the change the unit's decode checked is taken as it is, not walked again.
-        change = checkedChange(unit.bytes);
+        const { change: checked, ...writer } = unit;
+        change = checkedChange(unit.bytes, checked);
         checkServiceControlUnit(change, unit, this.#options);
         if (!pending.has(change.hash))
           pending.set(change.hash, {
             change,
-            unit: { ...unit, signer: unit.signer.slice() as PrincipalId, bytes: change.bytes },
+            unit: { ...writer, signer: unit.signer.slice() as PrincipalId, bytes: change.bytes },
           });
       } catch (e) {
         if (isWasmTrap(e)) throw e;
@@ -431,7 +438,7 @@ export class ServiceControlReplica {
     }
     if (bytes === undefined) return null;
     const change = checkChange(bytes);
-    const r = this.receiveChanges([{ ...writer, bytes: change.bytes }]);
+    const r = this.receiveChanges([{ ...writer, bytes: change.bytes, change }]);
     if (r.admitted.includes(change.hash)) return checkChange(bytes);
     const refused = r.refused.find((x) => x.hash === change.hash);
     if (refused !== undefined && !refused.held)

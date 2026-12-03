@@ -32,12 +32,11 @@ describe("A§3.5 decode once on a cold client of C", () => {
   });
 
   it("admits the changes a unit's decode checked without walking them again", () => {
-    const received = year.units.map((u) => ({
-      ...u,
-      bytes: serviceControlCodecFor({ resourceId: year.options.resource, actor: u.signer }).decode(
-        frameChange(u.bytes),
-      ).bytes,
-    }));
+    const received = year.units.map((u) => {
+      const codec = serviceControlCodecFor({ resourceId: year.options.resource, actor: u.signer });
+      const change = codec.decode(frameChange(u.bytes));
+      return { ...u, bytes: change.bytes, change };
+    });
     const before = changeDecodeCount();
     const { replica, result } = ServiceControlReplica.fromChanges(received, year.options);
     expect(changeDecodeCount() - before).toBe(0);
@@ -49,6 +48,27 @@ describe("A§3.5 decode once on a cold client of C", () => {
     expect(changeDecodeCount() - before).toBe(year.units.length);
     expect(result).toEqual(raw.result);
     expect(replica.heads()).toEqual(raw.replica.heads());
+    // The checked change is not kept with the unit (its parsed operations would live on).
+    const kept = replica.unitsMissingFrom(ServiceControlReplica.empty(year.options));
+    expect(kept.some((u) => "change" in u)).toBe(false);
+  });
+
+  it("checks the bytes when the change handed with them is not checkChange's own", () => {
+    const [unit] = year.units;
+    if (unit === undefined) throw new Error("a unit");
+    const change = checkChange(unit.bytes);
+    for (const [bytes, handed] of [
+      [unit.bytes, change],
+      [change.bytes, { ...change }],
+    ] as const) {
+      const before = changeDecodeCount();
+      const { result } = ServiceControlReplica.fromChanges(
+        [{ ...unit, bytes, change: handed }],
+        year.options,
+      );
+      expect(changeDecodeCount() - before).toBe(1);
+      expect(result.admitted).toEqual([change.hash]);
+    }
   });
 
   it("refuses a unit bound to another signer as before, its actor derived once", () => {
