@@ -297,10 +297,13 @@ const PREPARED_LIMIT = 4096;
  * and how many ordered verifications may still use them (a batch can carry
  * the same signed bytes more than once).
  */
-const prepared = new Map<
-  string,
-  { readonly message: Uint8Array; readonly valid: boolean; uses: number }
->();
+// Keyed by A and the signature; each entry holds the answers for the distinct
+// messages seen with those bytes, so equal signature bytes over different
+// messages never share (or crowd out) an answer.
+type PreparedAnswer = { readonly message: Uint8Array; readonly valid: boolean; uses: number };
+const prepared = new Map<string, PreparedAnswer[]>();
+const answerFor = (id: string, message: Uint8Array) =>
+  prepared.get(id)?.find((x) => bytesEqual(x.message, message));
 const preparedId = (publicKey: Uint8Array, signature: Uint8Array) =>
   String.fromCharCode(...publicKey, ...signature);
 
@@ -387,8 +390,8 @@ async function prepareOne(
     const a = Uint8Array.from(publicKey);
     const sig = Uint8Array.from(signature);
     const id = preparedId(a, sig);
-    const known = prepared.get(id);
-    if (known !== undefined && bytesEqual(known.message, message)) {
+    const known = answerFor(id, message);
+    if (known !== undefined) {
       known.uses = Math.max(known.uses, uses);
       return;
     }
@@ -398,7 +401,9 @@ async function prepareOne(
       const oldest = prepared.keys().next();
       if (oldest.done !== true) prepared.delete(oldest.value);
     }
-    prepared.set(id, { message: m, valid, uses });
+    const again = answerFor(id, m); // a concurrent check of the same input
+    if (again !== undefined) again.uses = Math.max(again.uses, uses);
+    else prepared.set(id, [...(prepared.get(id) ?? []), { message: m, valid, uses }]);
   } catch {
     // e.g. an "unsupported" rejection: nothing recorded, the synchronous path decides.
   }
@@ -447,14 +452,22 @@ export async function prepareEd25519VerifyMany(
     if (inputs.length === 0) return;
     const verify = await preparingBackend();
     if (verify === null) return;
-    // How often each signature occurs here: one answer serves every occurrence.
-    // One that fails rules 1–3 gets no answer, so it takes no room either.
-    const occurrences = new Map<string, number>();
-    const ids = inputs.map(({ publicKey, signature }) => {
-      if (!preparable(publicKey, signature)) return "";
+    // How often each exact input (A, message, signature) occurs here: one
+    // answer serves every occurrence. One that fails rules 1–3 gets no
+    // answer, so it takes no room either.
+    const occurrences = new Map<string, { message: Uint8Array; count: number }[]>();
+    const groups = inputs.map(({ publicKey, message, signature }) => {
+      if (!(message instanceof Uint8Array) || !preparable(publicKey, signature)) return undefined;
       const id = preparedId(publicKey, signature);
-      occurrences.set(id, (occurrences.get(id) ?? 0) + 1);
-      return id;
+      const same = occurrences.get(id) ?? [];
+      occurrences.set(id, same);
+      let group = same.find((x) => bytesEqual(x.message, message));
+      if (group === undefined) {
+        group = { message, count: 0 };
+        same.push(group);
+      }
+      group.count += 1;
+      return group;
     });
     // Make room by dropping the oldest answers that are not this batch's own,
     // so a second pass over part of a batch keeps the answers of the rest.
@@ -464,14 +477,15 @@ export async function prepareEd25519VerifyMany(
       if (prepared.size + fresh <= PREPARED_LIMIT) break;
       if (!occurrences.has(id)) prepared.delete(id);
     }
-    // One check per distinct signature: a repeat waits for no second answer.
-    const first = new Set<string>();
+    // One check per distinct input: a repeat waits for no second answer.
+    const first = new Set<object>();
     await Promise.all(
       inputs.map((input, i) => {
-        const id = ids[i] ?? "";
-        if (id !== "" && first.has(id)) return undefined;
-        first.add(id);
-        return prepareOne(verify, input, false, occurrences.get(id) ?? 1);
+        const group = groups[i];
+        if (group === undefined) return undefined;
+        if (first.has(group)) return undefined;
+        first.add(group);
+        return prepareOne(verify, input, false, group.count);
       }),
     );
   } catch {
@@ -516,10 +530,15 @@ export function verifyEd25519(
     if (native !== null && !passesRules1to3(publicKey, signature)) return false;
     if (prepared.size > 0) {
       const id = preparedId(publicKey, signature);
-      const answer = prepared.get(id);
-      if (answer !== undefined && bytesEqual(answer.message, message)) {
+      const answers = prepared.get(id);
+      const answer = answers?.find((x) => bytesEqual(x.message, message));
+      if (answers !== undefined && answer !== undefined) {
         answer.uses -= 1;
-        if (answer.uses <= 0) prepared.delete(id);
+        if (answer.uses <= 0) {
+          const rest = answers.filter((x) => x !== answer);
+          if (rest.length === 0) prepared.delete(id);
+          else prepared.set(id, rest);
+        }
         return answer.valid;
       }
     }

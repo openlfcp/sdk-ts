@@ -458,6 +458,24 @@ describe("batch pre-verification on Node's thread pool", () => {
     expect(native).toHaveBeenCalledTimes(1);
   });
 
+  it("checks equal signature bytes over different messages each on the pool, in order", async () => {
+    const native = vi.fn(() => true);
+    setNativeEd25519ForTesting(native);
+    // The real pool's answers: valid for the signed message, invalid for the other.
+    const pool = vi.fn<AsyncEd25519Verify>(async (a, m, s) => verifyEd25519Noble(a, m, s));
+    setNativeEd25519AsyncForTesting(pool);
+    const [a, m, s] = valid();
+    const other = Uint8Array.from([...m, 1]);
+    await prepareEd25519VerifyMany(inputs([valid(), [a, other, s], valid()]));
+    expect(pool).toHaveBeenCalledTimes(2);
+    expect([verifyEd25519(a, m, s), verifyEd25519(a, other, s), verifyEd25519(a, m, s)]).toEqual([
+      true,
+      false,
+      true,
+    ]);
+    expect(native).not.toHaveBeenCalled();
+  });
+
   it("uses WebCrypto in parallel where there is no sync native backend", async () => {
     setNativeEd25519ForTesting(null);
     const web = vi.fn<AsyncEd25519Verify>(async () => false);
