@@ -82,6 +82,20 @@ describe("A§3.5 decode once on a cold client of C", () => {
     }
   });
 
+  it("loads a Snapshot when a unit's handed decode is stale, as it does from the bytes alone", () => {
+    const snapshot = ServiceControlReplica.fromChanges(prefix, year.options).replica.snapshot();
+    // A decode of other valid bytes, tied to a buffer that now holds this unit's change.
+    const [first, other] = [prefix[0], prefix[1]];
+    if (first === undefined || other === undefined) throw new Error("units");
+    const stale = checkChange(other.bytes);
+    const units = prefix.map((u, i) =>
+      i === 0 ? { ...first, change: { ...stale, bytes: first.bytes } } : u,
+    );
+    const fromBytes = ServiceControlReplica.fromSnapshot(snapshot, year.options, prefix);
+    const fromStale = ServiceControlReplica.fromSnapshot(snapshot, year.options, units);
+    expect(fromStale.heads()).toEqual(fromBytes.heads());
+  });
+
   it("keeps its own bytes of a checked change: the caller's buffer may change", () => {
     const [unit] = year.units;
     if (unit === undefined) throw new Error("a unit");

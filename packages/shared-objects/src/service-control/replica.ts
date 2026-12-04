@@ -231,6 +231,8 @@ export class ServiceControlReplica {
     // change of the Snapshot (refusing bytes it cannot admit), a slice at a time, keeping no decode.
     const byHash = new Map<string, ServiceControlUnit>();
     for (const unit of verifiedUnits) {
+      // The unit is named by its current bytes, as replay names it: a decode handed with it may be
+      // stale (the buffer changed since), and replay then checks the bytes anew.
       const hash = refusedChangeHash(unit.bytes);
       if (hash !== undefined) byHash.set(hash, unit);
     }
