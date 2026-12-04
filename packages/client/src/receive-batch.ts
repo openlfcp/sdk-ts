@@ -126,6 +126,11 @@ export class ReceiveBatchStorage implements Inner {
     return true;
   }
 
+  /** True while a batch is open: a write held now goes with its commit. */
+  holding(): boolean {
+    return this.#depth > 0;
+  }
+
   /** Drops the held write of `key`: the caller is about to write it directly. */
   dropMark(key: string): void {
     this.#marks.delete(key);

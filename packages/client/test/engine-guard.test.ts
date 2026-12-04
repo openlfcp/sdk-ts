@@ -181,10 +181,15 @@ describe("crash-loop breaker (EngineGuard)", () => {
     ).rejects.toSatisfy(isEngineTrap);
     expect(await storage.localMarks.get(`applying:units:${toHex(R)}`)).toBeDefined();
     // Run 2 (restart): all three are suspects, replayed alone; "a" merges, the poison traps again.
+    // The batch's record was held (its removal waits for the rows), so that crash counted for none.
     const e2 = engine(always);
     await expect(applier(storage, e2).replayStored(VIEW)).rejects.toSatisfy(isEngineTrap);
     expect(e2.merged).toEqual(["a"]);
-    // Run 3: the poison crashed twice alone: quarantined, never given to the engine.
+    // Run 3: the poison traps alone a second time.
+    await expect(applier(storage, engine(always)).replayStored(VIEW)).rejects.toSatisfy(
+      isEngineTrap,
+    );
+    // Run 4: the poison crashed twice alone: quarantined, never given to the engine.
     const e3 = engine(always);
     const third = applier(storage, e3);
     const r = await third.replayStored(VIEW);
@@ -239,7 +244,7 @@ describe("crash-loop breaker (EngineGuard)", () => {
       isEngineTrap,
     );
     expect(await storage.localMarks.get(`applying:units:${toHex(R)}`)).toBe(
-      JSON.stringify([unitItem(u.unitId)]),
+      JSON.stringify({ held: [unitItem(u.unitId)] }),
     );
   });
 
@@ -361,7 +366,8 @@ describe("the crash record's removal in the batch's commit", () => {
 
   it("a suspect's record is removed at once: no crash after that blames it", async () => {
     const us = (await units("a", "b", "c")).map((u, i) => ({ ...u, value: "abc"[i] as string }));
-    // One crash on "b" in a batch: a and b are suspects, received alone next time.
+    // One crash on "b" in a batch, counted on a and b (the record made
+    // one not held for a batch): both are suspects, received alone next time.
     const before = async () => {
       const inner = new InMemoryLfcpStorage();
       await expect(
@@ -370,6 +376,9 @@ describe("the crash record's removal in the batch's commit", () => {
           us.slice(0, 2).map((u) => u.bytes),
         ),
       ).rejects.toSatisfy(isEngineTrap);
+      const record = `applying:units:${toHex(R)}`;
+      const { held } = JSON.parse((await inner.localMarks.get(record)) ?? "") as { held: string[] };
+      await inner.commit([{ op: "put-local-mark", key: record, value: JSON.stringify(held) }]);
       return inner;
     };
     const clean = crashing(await before(), Number.POSITIVE_INFINITY);
@@ -418,9 +427,45 @@ describe("the crash record's removal in the batch's commit", () => {
       .catch(swallowCrash);
     expect(first.merged).toEqual(["a"]);
     expect(await inner.localMarks.get(`applying:units:${toHex(R)}`)).toBe(
-      JSON.stringify([unitItem(a.unitId)]),
+      JSON.stringify({ held: [unitItem(a.unitId)] }),
     );
     await restartsClean(inner, [{ ...a, value: "a" }], "duplicate, crash before flush");
+  });
+
+  it("a crash after the call, before the rows' commit, counts no crash: a second interruption blames none", async () => {
+    const us = (await units("a", "b", "c")).map((u, i) => ({ ...u, value: "abc"[i] as string }));
+    // The engine merged all three; the process dies at the rows' commit (1).
+    const first = async () => {
+      const inner = new InMemoryLfcpStorage();
+      const e = engine();
+      await applier(crashing(inner, 1).storage, e)
+        .receiveBatch(
+          VIEW,
+          us.map((u) => u.bytes),
+        )
+        .catch(swallowCrash);
+      expect(e.merged).toEqual(["a", "b", "c"]);
+      return inner;
+    };
+    // The retry (suspects, alone) dies at each of its commits in turn, the
+    // suspects' own removals after the engine merged included.
+    const retry = async (storage: InMemoryLfcpStorage) => {
+      const next = applier(storage, engine());
+      await next.replayStored(VIEW);
+      await next.receiveBatch(
+        VIEW,
+        us.map((u) => u.bytes),
+      );
+    };
+    const clean = crashing(await first(), Number.POSITIVE_INFINITY);
+    await retry(clean.storage as InMemoryLfcpStorage);
+    expect(clean.commits.length).toBeGreaterThan(0);
+    for (let at = 0; at <= clean.commits.length; at++) {
+      const inner = await first();
+      await retry(crashing(inner, at).storage as InMemoryLfcpStorage).catch(swallowCrash);
+      await restartsClean(inner, us, `second crash at commit ${at}`);
+      expect(await inner.localMarks.list(""), `second crash at commit ${at}`).toEqual([]);
+    }
   });
 
   it("an existing record that lists an item twice counts one crash", async () => {
@@ -460,6 +505,10 @@ describe("the crash record's removal in the batch's commit", () => {
     expect(await inner.localMarks.get(`applying:units:${toHex(R)}`)).toBe(
       JSON.stringify([unitItem(b.unitId)]),
     );
+    // b's first record was held: that crash counted none. It traps alone once more.
+    await expect(
+      applier(inner, engine({ b: Number.POSITIVE_INFINITY })).replayStored(VIEW),
+    ).rejects.toSatisfy(isEngineTrap);
     // b crashed twice alone: quarantined at the next start.
     const r = await applier(inner, engine()).replayStored(VIEW);
     expect(r.crashed.map(toHex)).toEqual([toHex(b.unitId)]);

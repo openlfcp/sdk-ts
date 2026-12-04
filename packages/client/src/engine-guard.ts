@@ -25,16 +25,19 @@ import type { LfcpStorage } from "@openlfcp/storage";
  *
  * With a batch's storage (BatchMarks), the removal of a record whose items
  * are all unsuspected is written in the batch's own transaction, with the
- * rows of the units it applied: one synced write fewer per batch. A crash
- * before that commit loses those rows (they are fetched again) and leaves
- * the record, so its units are retried alone once; none of them is blamed
- * for it. A record that clears a suspect, or covers one, is removed at
- * once as before, so a crash after its call never counts against it.
+ * rows of the units it applied: one synced write fewer per batch. Such a
+ * record is stored as held (`{"held":[items]}`). A crash before that
+ * commit loses those rows (they are fetched again) and leaves the record,
+ * and a leftover held record cannot tell a crash inside the call from one
+ * after it. So its items are retried alone (`suspect` = 0) with no crash
+ * counted; none of them is blamed for it. A record that clears a suspect,
+ * or covers one, is removed at once as before, so a crash after its call
+ * never counts against it.
  *
  * So a single crash mid-apply (the normal crash-restart path) only costs a
  * retry; a unit is blamed only when it crashed the engine twice by itself.
- * A poison unit costs at most three process restarts (batch, alone, then
- * quarantined at the next start).
+ * A poison unit costs at most four process restarts (batch, alone twice,
+ * then quarantined at the next start).
  */
 
 /** A thrown value that looks like an engine trap (WebAssembly RuntimeError, a terminated module). */
@@ -60,6 +63,8 @@ export type Suspicion = 0 | 1 | 2;
 
 /** A storage batch that writes local marks in its own commit (ReceiveBatchStorage). */
 export interface BatchMarks {
+  /** True while a batch is open (holdMark would hold). */
+  holding(): boolean;
   /** Holds the write for the open batch's commit; false outside a batch. */
   holdMark(key: string, value: string | null): boolean;
   /** Drops a held write of `key`. */
@@ -113,10 +118,13 @@ export class EngineGuard {
     const leftover = await this.#storage.localMarks.get(this.#applying(R));
     const quarantined: EngineItem[] = [];
     if (leftover !== undefined) {
+      const record = JSON.parse(leftover) as EngineItem[] | { held: EngineItem[] };
+      // A held record may be left by a crash after the call: retry alone, count none.
+      const held = !Array.isArray(record);
       // One crash per item, even if a record lists it twice (a duplicate in a batch).
-      const items = [...new Set(JSON.parse(leftover) as EngineItem[])];
+      const items = [...new Set(held ? record.held : record)];
       for (const item of items) {
-        const n = (counts.get(item) ?? 0) + 1;
+        const n = (counts.get(item) ?? 0) + (held ? 0 : 1);
         counts.set(item, n);
         if (n === 2) quarantined.push(item);
       }
@@ -134,16 +142,16 @@ export class EngineGuard {
     return quarantined;
   }
 
-  /** How often `item` crashed the engine (after recover()). */
+  /** How often `item` crashed the engine (after recover()); a suspect of no crash yet is 1. */
   suspicion(resource: ResourceId, item: EngineItem): Suspicion {
-    const n = this.#suspects.get(toHex(resource))?.get(item) ?? 0;
-    return n >= 2 ? 2 : n === 1 ? 1 : 0;
+    const n = this.#suspects.get(toHex(resource))?.get(item);
+    return n === undefined ? 0 : n >= 2 ? 2 : 1;
   }
 
   /**
    * Runs `call` (the engine work on `items`) with the durable record in
    * place. Returns normally or with an ordinary error: the record is
-   * removed, and suspects of count 1 that went through are cleared. On a
+   * removed, and suspects below count 2 that went through are cleared. On a
    * trap the record stays (the module is dead; the process must restart)
    * and the trap is rethrown.
    */
@@ -152,28 +160,45 @@ export class EngineGuard {
     if (given.length === 0) return call();
     // Each item once: a unit delivered twice in a batch is one suspect after a crash.
     const items = [...new Set(given)];
+    const counts = this.#suspects.get(R);
+    // Its removal waits for the batch's commit only if it covers no suspect.
+    const held =
+      !items.some((item) => counts?.has(item) === true) && this.#batch?.holding() === true;
     // A removal still held for the batch must not land after this record.
     this.#batch?.dropMark(this.#applying(R));
     await this.#mark([
-      { op: "put-local-mark", key: this.#applying(R), value: JSON.stringify(items) },
+      {
+        op: "put-local-mark",
+        key: this.#applying(R),
+        value: JSON.stringify(held ? { held: items } : items),
+      },
     ]);
     let result: T;
     try {
       result = await call();
     } catch (e) {
       if (isEngineTrap(e)) throw e;
-      await this.#settled(R, items, false);
+      await this.#settled(R, items, held, false);
       throw e;
     }
-    await this.#settled(R, items, true);
+    await this.#settled(R, items, held, true);
     return result;
   }
 
-  async #settled(R: string, items: readonly EngineItem[], passed: boolean): Promise<void> {
+  async #settled(
+    R: string,
+    items: readonly EngineItem[],
+    held: boolean,
+    passed: boolean,
+  ): Promise<void> {
+    if (held && this.#batch?.holdMark(this.#applying(R), null)) return;
     const counts = this.#suspects.get(R);
-    const suspected = items.some((item) => (counts?.get(item) ?? 0) > 0);
-    if (!suspected && this.#batch?.holdMark(this.#applying(R), null)) return;
-    const cleared = passed ? items.filter((item) => counts?.get(item) === 1) : [];
+    const cleared = passed
+      ? items.filter((item) => {
+          const n = counts?.get(item);
+          return n !== undefined && n < 2;
+        })
+      : [];
     for (const item of cleared) counts?.delete(item);
     await this.#mark([
       { op: "put-local-mark", key: this.#applying(R), value: null },
