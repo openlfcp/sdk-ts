@@ -233,7 +233,6 @@ export function syntheticYear(o: YearOptions): {
   };
   tick(T0, intents);
 
-  let next = 0;
   const cleanup: { at: number; qid: string; aid: string }[] = [];
   const snapshots: number[] = [];
   const snapshotEvery = (o.snapshotEveryDays ?? 1) * 48;
@@ -313,7 +312,6 @@ export function syntheticYear(o: YearOptions): {
     for (const { q, b } of asks) {
       answerUntil(q);
       const [qid, aid] = [ruid(q), ruid(q + 5 * MINUTE)];
-      next++;
       const hash = rhex();
       bridge.write([
         {
