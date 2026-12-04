@@ -8,10 +8,10 @@
 // (`allSnapshotBytes`) as the evidence of what the retention saves. A year takes a minute or
 // two, so it runs with LFCP_YEAR_BYTES=1; a shorter year (LFCP_YEAR_DAYS) always runs.
 
-import { dataEpoch } from "@openlfcp/core";
+import { dataEpoch, toHex } from "@openlfcp/core";
 import { frameSnapshot } from "@openlfcp/shared-objects/admission";
 import { ServiceControlReplica } from "@openlfcp/shared-objects/service-control";
-import { sealSnapshot } from "@openlfcp/wire";
+import { normalizeLiveHaves, sealSnapshot } from "@openlfcp/wire";
 import { describe, expect, it } from "vitest";
 import { sealedYear } from "./sealed-year.js";
 
@@ -31,10 +31,15 @@ describe("A§3.5 bytes of the synthetic year of C", () => {
     let allSnapshots = 0;
     let latestSnapshot = 0;
     for (const [n, at] of y.year.snapshots.entries()) {
-      const save = ServiceControlReplica.fromChanges(
-        y.year.units.slice(0, at),
-        y.year.options,
-      ).replica.save();
+      const prefix = y.year.units.slice(0, at);
+      // The canonical frontier of the same prefix: per signer, the highest actor sequence held.
+      const top = new Map<string, { principalId: (typeof prefix)[number]["signer"]; n: bigint }>();
+      for (const u of prefix) {
+        const key = toHex(u.signer);
+        const n = BigInt(u.actorSeq);
+        if (n > (top.get(key)?.n ?? 0n)) top.set(key, { principalId: u.signer, n });
+      }
+      const save = ServiceControlReplica.fromChanges(prefix, y.year.options).replica.save();
       saves += save.length;
       latestSnapshot = sealSnapshot(
         {
@@ -42,7 +47,9 @@ describe("A§3.5 bytes of the synthetic year of C", () => {
           dataEpoch: dataEpoch(0n),
           snapshotSeq: BigInt(n + 1),
           controlHead: y.view.state.head,
-          frontier: [],
+          frontier: normalizeLiveHaves(
+            [...top.values()].map((t) => ({ principalId: t.principalId, contiguous: t.n })),
+          ),
         },
         frameSnapshot(save),
         y.dek,
