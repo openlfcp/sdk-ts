@@ -2,8 +2,10 @@
 # job): a synthetic 365-day year received cold into SQLite by 3 clients, the
 # median at most 15 s (the owner's 0.6 gate; 10 s is the target after 0.6;
 # this runner's speed varies about 1.6x between runs); history (units and
-# weekly Snapshots) at most 32 MiB; admission at most 5 s; the cold client's
-# peak RSS at most 350 MiB with capped V8 heap. The figures go to the job
+# weekly Snapshots) at most 32 MiB; admission at most 5 s; cold connect of the
+# year at most 15 s by the median of 3 cold clients (owner-queue Q-32,
+# 2026-12-04; 10 s is the post-0.6 target); the cold clients' peak RSS at most
+# 350 MiB with capped V8 heap. The figures go to the job
 # summary. The two files run one after the other, so they do not share the
 # runner's CPUs.
 name: Service-control year
