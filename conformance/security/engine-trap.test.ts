@@ -6,8 +6,11 @@
 // hands the change straight to Automerge (a test seam that skips the §11.2
 // depth admission a real receiver applies); the breaker must:
 // - classify the real trap as a trap (isEngineTrap) and leave the apply record;
-// - after a restart, make the unit a suspect and replay it alone (it traps again);
-// - after the next restart, quarantine it: never handed to the engine again,
+// - after a restart, make the unit a suspect and replay it alone (it traps
+//   again). The first record was held for the batch's commit, which a crash
+//   after the call leaves too, so that crash counts none;
+// - after the next restart, count the crash alone and replay it alone again;
+// - after the one after, quarantine it: never handed to the engine again,
 //   the engine alive, and a re-delivered copy refused.
 
 import { spawnSync } from "node:child_process";
@@ -68,20 +71,30 @@ describe("the crash-loop breaker against a real Automerge trap", () => {
         const marks = first.marks as [string, string][];
         expect(marks.map(([k]) => k)).toEqual(["applying:units:R"]);
         const unit = `unit:${(marks[0]?.[1].match(/unit:([0-9a-f]+)/) ?? [])[1]}`;
+        expect(marks[0]?.[1]).toBe(`{"held":["${unit}"]}`);
 
         const second = start(dir, "restart");
         expect(second).toMatchObject({ trap: true, applied: 1, engineAlive: false });
         expect(second.marks).toEqual(
+          expect.arrayContaining([
+            [`suspect:R:${unit}`, "0"],
+            ["applying:units:R", `["${unit}"]`],
+          ]),
+        );
+
+        const third = start(dir, "restart");
+        expect(third).toMatchObject({ trap: true, applied: 1, engineAlive: false });
+        expect(third.marks).toEqual(
           expect.arrayContaining([
             [`suspect:R:${unit}`, "1"],
             ["applying:units:R", `["${unit}"]`],
           ]),
         );
 
-        const third = start(dir, "restart");
-        expect(third).toMatchObject({ applied: 0, engineAlive: true, replayed: [] });
-        expect(third.crashed).toEqual([unit.slice("unit:".length)]);
-        expect(third.marks).toEqual([[`suspect:R:${unit}`, "2"]]);
+        const fourth = start(dir, "restart");
+        expect(fourth).toMatchObject({ applied: 0, engineAlive: true, replayed: [] });
+        expect(fourth.crashed).toEqual([unit.slice("unit:".length)]);
+        expect(fourth.marks).toEqual([[`suspect:R:${unit}`, "2"]]);
 
         const again = start(dir, "redeliver");
         expect(again).toMatchObject({ applied: 0, engineAlive: true });
@@ -90,6 +103,6 @@ describe("the crash-loop breaker against a real Automerge trap", () => {
         rmSync(dir, { recursive: true, force: true });
       }
     },
-    4 * START_TIMEOUT_MS,
+    5 * START_TIMEOUT_MS,
   );
 });
