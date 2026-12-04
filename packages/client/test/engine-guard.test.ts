@@ -408,6 +408,36 @@ describe("the crash record's removal in the batch's commit", () => {
     }
   });
 
+  it("a unit delivered twice in a batch is one suspect after a crash before the flush", async () => {
+    const [a] = (await units("a")) as [U];
+    const inner = new InMemoryLfcpStorage();
+    // Commit 0 is the record; the process dies at the rows' commit (1).
+    const first = engine();
+    await applier(crashing(inner, 1).storage, first)
+      .receiveBatch(VIEW, [a.bytes, a.bytes])
+      .catch(swallowCrash);
+    expect(first.merged).toEqual(["a"]);
+    expect(await inner.localMarks.get(`applying:units:${toHex(R)}`)).toBe(
+      JSON.stringify([unitItem(a.unitId)]),
+    );
+    await restartsClean(inner, [{ ...a, value: "a" }], "duplicate, crash before flush");
+  });
+
+  it("an existing record that lists an item twice counts one crash", async () => {
+    const storage = new InMemoryLfcpStorage();
+    const item = "unit:cc" as const;
+    await storage.commit([
+      {
+        op: "put-local-mark",
+        key: `applying:units:${toHex(R)}`,
+        value: JSON.stringify([item, item]),
+      },
+    ]);
+    const guard = new EngineGuard(storage, "units");
+    expect(await guard.recover(R)).toEqual([]);
+    expect(guard.suspicion(R, item)).toBe(1);
+  });
+
   it("a held removal never erases a later unit's crash record", async () => {
     const inner = new InMemoryLfcpStorage();
     const [a, b] = (await units("a", "b")) as [U, U];

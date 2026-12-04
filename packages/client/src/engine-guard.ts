@@ -113,7 +113,8 @@ export class EngineGuard {
     const leftover = await this.#storage.localMarks.get(this.#applying(R));
     const quarantined: EngineItem[] = [];
     if (leftover !== undefined) {
-      const items = JSON.parse(leftover) as EngineItem[];
+      // One crash per item, even if a record lists it twice (a duplicate in a batch).
+      const items = [...new Set(JSON.parse(leftover) as EngineItem[])];
       for (const item of items) {
         const n = (counts.get(item) ?? 0) + 1;
         counts.set(item, n);
@@ -146,9 +147,11 @@ export class EngineGuard {
    * trap the record stays (the module is dead; the process must restart)
    * and the trap is rethrown.
    */
-  async run<T>(resource: ResourceId, items: readonly EngineItem[], call: () => T | Promise<T>) {
+  async run<T>(resource: ResourceId, given: readonly EngineItem[], call: () => T | Promise<T>) {
     const R = toHex(resource);
-    if (items.length === 0) return call();
+    if (given.length === 0) return call();
+    // Each item once: a unit delivered twice in a batch is one suspect after a crash.
+    const items = [...new Set(given)];
     // A removal still held for the batch must not land after this record.
     this.#batch?.dropMark(this.#applying(R));
     await this.#mark([
