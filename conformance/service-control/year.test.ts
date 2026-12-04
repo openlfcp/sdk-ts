@@ -1,5 +1,5 @@
 // A§3.5 (E-030): history, admission and cold connect of C on a bridge-style synthetic history,
-// held to the budget: history (the units and every weekly Snapshot the plugin publishes) ≤ 32 MiB,
+// held to the budget: history (every stored Data Unit and the plugin's latest Snapshot, E27) ≤ 32 MiB,
 // admission ≤ 5 s, cold connect ≤ 10 s, peak RSS ≤ 350 MiB. LFCP_SC_YEAR=14,365 runs those lengths
 // in days and prints the figures (cold-sync.test.ts holds the cold receive of the units). Cold connect here is the SDK's part: the replica from the plugin's latest
 // Snapshot (weekly) and the units it carries, the tail after it, then the reads a client makes of C (validate, creatorsOf, requestHistory), here and
@@ -15,6 +15,7 @@ import {
 import { describe, expect, it } from "vitest";
 import { syntheticYear } from "../../packages/shared-objects/test/support/service-control-year.js";
 import { measureColdClient } from "./cold-client.mjs";
+import { sealedYear } from "./sealed-year.js";
 
 const DAYS = (process.env.LFCP_SC_YEAR ?? "")
   .split(",")
@@ -22,20 +23,25 @@ const DAYS = (process.env.LFCP_SC_YEAR ?? "")
   .map(Number);
 
 const MIB = 2 ** 20;
-/** History of C ≤ 32 MiB: the owner's A§3.5 budget for 0.6 (units and Snapshots). */
-const HISTORY_LIMIT_MIB = 32;
+/** History of C ≤ 32 MiB: the owner's A§3.5 budget for 0.6 (all units and the latest Snapshot, E27). */
+const HISTORY_LIMIT_BYTES = 32 * MIB;
 
-/** The bytes of every Snapshot the plugin publishes over the history (untimed). */
-function snapshotBytes(year: ReturnType<typeof syntheticYear>): number {
-  const { replica } = ServiceControlReplica.fromChanges([], year.options);
-  let from = 0;
-  let total = 0;
-  for (const at of year.snapshots) {
-    expect(replica.receiveChanges(year.units.slice(from, at)).refused).toEqual([]);
-    from = at;
-    total += replica.snapshot().length;
-  }
-  return total;
+/**
+ * The bytes the server retains for C (E27, A§3.5): every Data Unit, signed and encrypted as
+ * stored, and the plugin's latest Snapshot as stored (earlier Snapshots are dropped, not history).
+ */
+async function retainedHistory(days: number): Promise<{ units: number; snapshot: number }> {
+  const { year, sealed, snapshot } = await sealedYear(days);
+  const latest = year.snapshots.at(-1) ?? 0;
+  const { replica, result } = ServiceControlReplica.fromChanges(
+    year.units.slice(0, latest),
+    year.options,
+  );
+  expect(result.refused).toEqual([]);
+  return {
+    units: sealed.reduce((n, u) => n + u.length, 0),
+    snapshot: (await snapshot(replica.save(), latest)).length,
+  };
 }
 
 const timed = <T>(f: () => T): [T, number] => {
@@ -46,9 +52,8 @@ const timed = <T>(f: () => T): [T, number] => {
 
 describe.skipIf(DAYS.length === 0)("A§3.5 admission and cold connect of C", () => {
   for (const days of DAYS)
-    it(`${days} days of bridge-style history`, () => {
+    it(`${days} days of bridge-style history`, async () => {
       const [year, generate] = timed(() => syntheticYear({ days, snapshotEveryDays: 7 }));
-      const bytes = year.units.reduce((n, u) => n + u.bytes.length, 0);
       // The worst case: a client connecting just before the plugin's next Snapshot, the tail a
       // whole period (the last Snapshot is taken at the end of the history).
       const at = year.snapshots.at(-2) ?? year.units.length;
@@ -80,14 +85,16 @@ describe.skipIf(DAYS.length === 0)("A§3.5 admission and cold connect of C", () 
         cold.creatorsOf("approvals", Object.keys(state.approvals)[0] ?? "");
       });
       const [, requestHistory] = timed(() => cold.requestHistory());
-      const snapshots = snapshotBytes(year);
+      const retained = await retainedHistory(days);
+      const historyBytes = retained.units + retained.snapshot;
       const figures = {
         days,
         units: year.units.length,
-        unitMiB: +(bytes / MIB).toFixed(2),
+        unitMiB: +(retained.units / MIB).toFixed(2),
         snapshots: year.snapshots.length,
-        snapshotMiB: +(snapshots / MIB).toFixed(2),
-        historyMiB: +((bytes + snapshots) / MIB).toFixed(2),
+        latestSnapshotMiB: +(retained.snapshot / MIB).toFixed(2),
+        historyBytes,
+        historyMiB: +(historyBytes / MIB).toFixed(2),
         generateMs: generate,
         admissionMs: admission,
         engineAdmissionMs: engine,
@@ -99,7 +106,7 @@ describe.skipIf(DAYS.length === 0)("A§3.5 admission and cold connect of C", () 
         coldClient: measureColdClient(snapshot, year.units, tail.length, year.options),
       };
       console.info(`E-030 C admission: ${JSON.stringify(figures)}`);
-      expect(figures.historyMiB).toBeLessThanOrEqual(HISTORY_LIMIT_MIB);
+      expect(historyBytes).toBeLessThanOrEqual(HISTORY_LIMIT_BYTES);
       // A§3.5: admission ≤ 5 s, cold connect ≤ 10 s (the cold client loads the Snapshot through
       // ServiceControlDataProfile.snapshotBinding().load, §2.5).
       expect(figures.admissionMs).toBeLessThanOrEqual(5_000);
