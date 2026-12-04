@@ -1,10 +1,12 @@
 // A§3.5 (svc-7): where the bytes of the synthetic year of C go. The year of T§3 (8 sections, a
 // heartbeat every 30 minutes, 20 transitions a day per binding, 2 questions a week per binding,
 // the plugin's Snapshot once a week) is written as real signed, encrypted Data Units and
-// Snapshots, and the history is counted as the server stores it (the bridge's
-// `SUM(length(bytes))` over `data_units` and `snapshots`), per component. It reports; the
-// budget itself (20 MiB) is the bridge's nightly c-year.yml. A year takes a minute or two, so
-// it runs with LFCP_YEAR_BYTES=1; a shorter year (LFCP_YEAR_DAYS) always runs.
+// Snapshots, and the history is counted as the server stores it, per component: every Data
+// Unit plus only the latest Snapshot per (resource, publisher), since a Snapshot is a derived
+// accelerator and the server keeps one (spec decision). The total must fit the 20 MiB budget
+// of the bridge's nightly c-year.yml. The bytes of all weekly Snapshots are still reported
+// (`allSnapshotBytes`) as the evidence of what the retention saves. A year takes a minute or
+// two, so it runs with LFCP_YEAR_BYTES=1; a shorter year (LFCP_YEAR_DAYS) always runs.
 
 import { dataEpoch } from "@openlfcp/core";
 import { frameSnapshot } from "@openlfcp/shared-objects/admission";
@@ -26,14 +28,15 @@ describe("A§3.5 bytes of the synthetic year of C", () => {
     const changes = y.year.units.map((u) => u.bytes);
     const units = sum(y.sealed);
     let saves = 0;
-    let snapshots = 0;
+    let allSnapshots = 0;
+    let latestSnapshot = 0;
     for (const [n, at] of y.year.snapshots.entries()) {
       const save = ServiceControlReplica.fromChanges(
         y.year.units.slice(0, at),
         y.year.options,
       ).replica.save();
       saves += save.length;
-      snapshots += sealSnapshot(
+      latestSnapshot = sealSnapshot(
         {
           resourceId: y.resourceId,
           dataEpoch: dataEpoch(0n),
@@ -45,6 +48,7 @@ describe("A§3.5 bytes of the synthetic year of C", () => {
         y.dek,
         y.root,
       ).bytes.length;
+      allSnapshots += latestSnapshot;
     }
     const figures = {
       days,
@@ -55,14 +59,15 @@ describe("A§3.5 bytes of the synthetic year of C", () => {
       envelopeBytesPerUnit: Math.round((units - sum(changes)) / y.sealed.length),
       snapshots: y.year.snapshots.length,
       automergeSaveBytes: saves,
-      snapshotBytes: snapshots,
-      historyBytes: units + snapshots,
+      allSnapshotBytes: allSnapshots,
+      latestSnapshotBytes: latestSnapshot,
+      historyBytes: units + latestSnapshot,
       budget: 20 * 1024 * 1024,
     };
     console.info(`A§3.5 year bytes: ${JSON.stringify(figures)}`);
     expect(y.sealed.length).toBe(y.year.units.length);
-    expect(figures.historyBytes).toBe(units + snapshots);
-    // A Snapshot carries every change (SOP §13): none is smaller than the history it covers.
-    expect(snapshots).toBeGreaterThan(0);
+    // A Snapshot carries every change (SOP §13), so the latest one is non-empty.
+    expect(latestSnapshot).toBeGreaterThan(0);
+    expect(figures.historyBytes).toBeLessThanOrEqual(figures.budget);
   }, 3_600_000);
 });
