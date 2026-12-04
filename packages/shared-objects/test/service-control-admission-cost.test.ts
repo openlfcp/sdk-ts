@@ -14,28 +14,33 @@ describe("A§3.5 per-unit admission cost of a Snapshot of C", () => {
   const prefix = year.units.slice(0, at);
   const snapshot = ServiceControlReplica.fromChanges(prefix, year.options).replica.snapshot();
 
-  const cold = (units: typeof prefix) => {
+  // One timing boundary for every input: the decode of the units (when they come decoded) and
+  // the admission of the Snapshot, from the same raw units.
+  const cold = (decode: boolean) => {
     const before = changeDecodeCount();
     const t = performance.now();
+    const units = decode
+      ? prefix.map((u) => {
+          const change = checkChange(u.bytes);
+          return { ...u, bytes: change.bytes, change };
+        })
+      : prefix;
     const replica = ServiceControlReplica.fromSnapshot(snapshot, year.options, units);
     return { replica, ms: performance.now() - t, decodes: changeDecodeCount() - before };
   };
 
-  it("walks each unit once as bytes, and not at all when its change is handed with it", () => {
-    const bytes = cold(prefix);
+  it("reports the per-unit cost from bytes and from a decode done first, end to end", () => {
+    const bytes = cold(false);
     expect(bytes.decodes).toBe(prefix.length);
-    // The decode of the Data Unit (outside admission's cost), then admission of its result.
-    const decoded = prefix.map((u) => {
-      const change = checkChange(u.bytes);
-      return { ...u, bytes: change.bytes, change };
-    });
-    const handed = cold(decoded);
-    expect(handed.decodes).toBe(0);
+    // The decode of the Data Unit is inside the timing, so the two are the same work end to end.
+    const handed = cold(true);
+    // The handed decode is not walked again: the decodes counted are the ones made in the timing.
+    expect(handed.decodes).toBe(prefix.length);
     expect(handed.replica.heads()).toEqual(bytes.replica.heads());
     expect(handed.replica.validate()).toEqual(bytes.replica.validate());
     const us = (ms: number) => ((ms * 1000) / prefix.length).toFixed(1);
     console.log(
-      `per-unit admission, ${prefix.length} units: ${us(bytes.ms)} us from bytes (decode included), ${us(handed.ms)} us pre-decoded`,
+      `per-unit admission, ${prefix.length} units: ${us(bytes.ms)} us from bytes, ${us(handed.ms)} us decoded first (both include the decode)`,
     );
   });
 });
