@@ -83,13 +83,14 @@ function chainOf(resource: Uint8Array): Extract<ChainResult, { kind: "linear" }>
 }
 
 /** `days` of history of C, each change a Data Unit chained to its actor's previous one. */
-export async function sealedYear(days: number) {
+export async function sealedYear(days: number, snapshotEveryDays = 1) {
   const ids = new Map<string, { signer: Signer; cls: ServiceControlSignerClass }>([
     [toHex(ROOT.descriptor.principalId), { signer: ROOT, cls: "root" }],
     [toHex(BRIDGE.descriptor.principalId), { signer: BRIDGE, cls: "service-device" }],
   ]);
   const year = syntheticYear({
     days,
+    snapshotEveryDays,
     root: ROOT.descriptor.principalId,
     bridge: BRIDGE.descriptor.principalId,
   });
@@ -148,5 +149,5 @@ export async function sealedYear(days: number) {
     });
     return created.bytes;
   };
-  return { view, resourceId, year, sealed, snapshot, client };
+  return { view, resourceId, sealed, client, year, snapshot, root: ROOT, dek: DEK0 };
 }

@@ -53,8 +53,6 @@ const DAY = 1440 * MINUTE;
 const T0 = Date.parse("2026-01-05T00:00:00Z");
 const iso = (t: number) => new Date(t).toISOString().replace(/\.\d{3}Z$/, "Z");
 const bytes32 = (n: number) => Uint8Array.from({ length: 32 }, (_, i) => (n * 7 + i) & 0xff);
-const uid = (n: number) => `0196f2a0-0000-7000-8000-${String(n).padStart(12, "0")}`;
-const hex = (n: number) => toHex(bytes32(n));
 
 class Writer {
   doc: A.Doc<Record<string, unknown>>;
@@ -113,6 +111,23 @@ export function syntheticYear(o: YearOptions): {
   const rnd = () => {
     s = (s * 1103515245 + 12345) & 0x7fffffff;
     return s / 0x7fffffff;
+  };
+  // Ids and hashes are random, as the bridge's are (uuid v7, randomBytes): sequential ones
+  // compress far better than real ones, which would understate the bytes of a Snapshot. A
+  // stream of its own, so the schedule of the year does not depend on it.
+  let r = (o.seed ?? 1) * 2654435761 + 1;
+  const rbyte = () => {
+    r = (Math.imul(r, 1664525) + 1013904223) >>> 0;
+    return r >>> 24;
+  };
+  const rhex = () => toHex(Uint8Array.from({ length: 32 }, rbyte));
+  const ruid = (t: number) => {
+    const b = Uint8Array.from({ length: 16 }, rbyte);
+    for (let i = 0; i < 6; i++) b[i] = Math.floor(t / 2 ** (8 * (5 - i))) & 0xff;
+    b[6] = 0x70 | ((b[6] as number) & 0x0f);
+    b[8] = 0x80 | ((b[8] as number) & 0x3f);
+    const h = toHex(b);
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
   };
   const C = resourceId(bytes32(150));
   const options = {
@@ -189,8 +204,8 @@ export function syntheticYear(o: YearOptions): {
       refused: 0,
       unconfirmed: 0,
       preview: {
-        id: uid(1_000_000 + b * 1000 + (generation[b] as number)),
-        planHash: hex(b + (generation[b] as number)),
+        id: ruid(t),
+        planHash: rhex(),
         filter: "default",
         list: `Shared list ${b + 1}`,
         items: ["Buy milk", "Call the bank", "Renew passport", "Book flights", "Pay rent"],
@@ -218,7 +233,6 @@ export function syntheticYear(o: YearOptions): {
   };
   tick(T0, intents);
 
-  let next = 0;
   const cleanup: { at: number; qid: string; aid: string }[] = [];
   const snapshots: number[] = [];
   const snapshotEvery = (o.snapshotEveryDays ?? 1) * 48;
@@ -250,7 +264,7 @@ export function syntheticYear(o: YearOptions): {
         stray(bridge, [
           {
             intent: "answer.create",
-            aid: uid(next + 1),
+            aid: ruid(a),
             answer: { qid, snapshotHash: hash, choice: "accept", at },
           },
         ]);
@@ -297,8 +311,8 @@ export function syntheticYear(o: YearOptions): {
     asks.sort((x, y) => x.q - y.q);
     for (const { q, b } of asks) {
       answerUntil(q);
-      const [qid, aid] = [uid(++next), uid(++next)];
-      const hash = hex(next);
+      const [qid, aid] = [ruid(q), ruid(q + 5 * MINUTE)];
+      const hash = rhex();
       bridge.write([
         {
           intent: "question.create",
@@ -307,7 +321,7 @@ export function syntheticYear(o: YearOptions): {
             binding: bindings[b] as string,
             generation: generation[b],
             kind: "mass_delete",
-            anomalyId: uid(++next),
+            anomalyId: ruid(q),
             snapshotHash: hash,
             items: ["Buy milk", "Call the bank", "Renew passport", "Book flights", "Pay rent"],
             counts: { deleted: 14 },
