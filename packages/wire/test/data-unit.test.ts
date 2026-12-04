@@ -31,6 +31,7 @@ import {
   InMemorySeenUnits,
   objectId,
   parseDataUnit,
+  prepareDataUnits,
   principalDescriptorFromKeys,
   type ReceivedDataUnit,
   receiveDataUnit,
@@ -566,5 +567,100 @@ describe("sequence typing", () => {
       expect(() => unit({ seq: s as ActorSequence })).toThrow(
         expect.objectContaining({ code: "OUT_OF_RANGE" }),
       );
+  });
+});
+
+describe("receiveDataUnit: a unit parsed by the caller (E-030p)", () => {
+  it("gives the same result as parsing the bytes itself, and ignores a parse of other bytes", async () => {
+    const stranger: Signer = (() => {
+      const key = importSigningKey(seq32(77));
+      return { key, descriptor: principalDescriptorFromKeys(key, importAgreementKey(seq32(78))) };
+    })();
+    const first = unit({ seq: 1n });
+    const tampered = Uint8Array.from(unit({ seq: 2n, prev: first.unitId }).bytes);
+    tampered[tampered.length - 70] = (tampered[tampered.length - 70] as number) ^ 1;
+    const inputs: Uint8Array[] = [
+      first.bytes,
+      first.bytes, // replay
+      unit({ seq: 1n, plaintext: text("twin") }).bytes, // equivocation
+      tampered, // INVALID_SIGNATURE
+      signObject(parseDataUnit(unit({ seq: 3n }).bytes).signed.payloadBytes, CARLA).bytes,
+      unit({ by: stranger }).bytes, // MISSING_DEPENDENCY
+      unit({ seq: 5n, prev: first.unitId }).bytes, // held: gap
+      handmade(
+        {
+          dataEpoch: dataEpoch(0n),
+          actorSeq: actorSequence(2n),
+          prevDataUnitId: first.unitId,
+          controlHead: C1,
+        },
+        { actorSeq: actorSequence(9n) },
+      ).bytes, // AEAD failure
+      unit({ seq: 2n, prev: first.unitId }).bytes,
+      Uint8Array.of(0x80), // malformed
+    ];
+    const other = parseDataUnit(unit({ seq: 7n }).bytes);
+    const tryParse = (bytes: Uint8Array) => {
+      try {
+        return parseDataUnit(bytes);
+      } catch {
+        return undefined;
+      }
+    };
+    const given = {
+      same: tryParse,
+      other: () => other, // another unit's parse: ignored
+      copy: (bytes: Uint8Array) => {
+        const p = tryParse(bytes); // not made by parseDataUnit: ignored
+        return p === undefined
+          ? undefined
+          : { ...p, payload: { ...p.payload, actorSeq: actorSequence(9n) } };
+      },
+    };
+    const plain = receiver();
+    const want = [];
+    for (const bytes of inputs) want.push(await plain.receive(bytes));
+    expect(new Set(want.map(kindOf)).size).toBeGreaterThan(6);
+    for (const parse of Object.values(given)) {
+      const seen = new InMemorySeenUnits();
+      const got = [];
+      for (const bytes of inputs) {
+        const parsed = parse(bytes);
+        got.push(
+          await receiveDataUnit(BEFORE_ROTATION, bytes, {
+            seen,
+            dek: deks,
+            profile: OPAQUE,
+            ...(parsed === undefined ? {} : { parsed }),
+          }),
+        );
+      }
+      expect(got).toEqual(want);
+    }
+  });
+});
+
+describe("prepareDataUnits: pre-verification leaves the ordered checks alone (E-030p2)", () => {
+  it("never calls resolvePrincipal, so a resolved actor's bad signature is still INVALID_SIGNATURE", async () => {
+    const stranger: Signer = (() => {
+      const key = importSigningKey(seq32(77));
+      return { key, descriptor: principalDescriptorFromKeys(key, importAgreementKey(seq32(78))) };
+    })();
+    const bytes = Uint8Array.from(unit({ by: stranger }).bytes);
+    bytes[bytes.length - 70] = (bytes[bytes.length - 70] as number) ^ 1; // inside the ciphertext
+    let calls = 0;
+    const resolvePrincipal = () => (++calls === 1 ? stranger.descriptor : undefined);
+    const parsed = parseDataUnit(bytes);
+    await prepareDataUnits(BEFORE_ROTATION, [parsed, parseDataUnit(unit().bytes)]);
+    expect(calls).toBe(0);
+    const r = await receiveDataUnit(BEFORE_ROTATION, bytes, {
+      seen: new InMemorySeenUnits(),
+      dek: deks,
+      profile: OPAQUE,
+      parsed,
+      resolvePrincipal,
+    });
+    expect(kindOf(r)).toBe("rejected:INVALID_SIGNATURE");
+    expect(calls).toBe(1);
   });
 });

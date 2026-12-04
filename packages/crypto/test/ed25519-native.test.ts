@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type AsyncEd25519Verify,
   detectNativeEd25519,
+  detectNativeEd25519Async,
   detectWebCryptoEd25519,
   passesProbes,
   passesProbesAsync,
@@ -13,6 +14,8 @@ import {
   ed25519Backend,
   generateSigningKeyPair,
   prepareEd25519Verify,
+  prepareEd25519VerifyMany,
+  setNativeEd25519AsyncForTesting,
   setNativeEd25519ForTesting,
   setWebCryptoEd25519ForTesting,
   verifyEd25519,
@@ -37,6 +40,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   setNativeEd25519ForTesting(undefined);
+  setNativeEd25519AsyncForTesting(undefined);
   setWebCryptoEd25519ForTesting(undefined);
 });
 
@@ -326,3 +330,158 @@ describe("WebCrypto Ed25519 at verification", () => {
 function hex(v: { publicKey: string; message: string; signature: string }) {
   return [fromHex(v.publicKey), fromHex(v.message), fromHex(v.signature)] as const;
 }
+
+describe("batch pre-verification on Node's thread pool", () => {
+  const inputs = (cases: readonly (readonly [Uint8Array, Uint8Array, Uint8Array])[]) =>
+    cases.map(([publicKey, message, signature]) => ({ publicKey, message, signature }));
+
+  it("detects a thread-pool backend that passes the probes", async () => {
+    expect(await detectNativeEd25519Async()).not.toBeNull();
+    vi.spyOn(host, "getBuiltinModule").mockReturnValue(undefined);
+    expect(await detectNativeEd25519Async()).toBeNull();
+  });
+
+  it("starts every check before the first answers, and each answer is used once", async () => {
+    let started = 0;
+    const settle: (() => void)[] = [];
+    // A lying backend shows whose answer is used; real ones pass the probes.
+    const pool = vi.fn<AsyncEd25519Verify>(
+      () =>
+        new Promise((resolve) => {
+          started++;
+          settle.push(() => resolve(false));
+        }),
+    );
+    setNativeEd25519AsyncForTesting(pool);
+    const second = hex(RFC8032.TEST_2);
+    const done = prepareEd25519VerifyMany(inputs([valid(), second]));
+    await vi.waitFor(() => expect(started).toBe(2));
+    for (const f of settle) f();
+    await done;
+    expect(verifyEd25519(...second)).toBe(false);
+    expect(verifyEd25519(...valid())).toBe(false); // the pool's answer
+    expect(verifyEd25519(...valid())).toBe(true); // used once; then the sync native
+  });
+
+  it("skips what fails rules 1–3 and lets the sync path decide when the pool rejects", async () => {
+    const pool = vi.fn<AsyncEd25519Verify>(() => Promise.reject(new Error("unsupported")));
+    setNativeEd25519AsyncForTesting(pool);
+    const [a, m, s] = valid();
+    const highS = fromHex(toHex(s).slice(0, 64) + L_LE); // S = L: fails rule 1
+    await prepareEd25519VerifyMany(inputs([valid(), [a, m, highS]]));
+    expect(verifyEd25519(...valid())).toBe(true);
+    expect(pool).toHaveBeenCalledTimes(1);
+    await prepareEd25519VerifyMany(inputs([[a, m, s.subarray(1)]]));
+    expect(pool).toHaveBeenCalledTimes(1);
+  });
+
+  it("agrees with the sync native path on every edge case, in input order", async () => {
+    const cases = agreementCases();
+    const expected = cases.map(([a, m, s]) => both(a, m, s)[0]);
+    setNativeEd25519ForTesting(undefined);
+    await prepareEd25519VerifyMany(inputs(cases));
+    expect(cases.map(([a, m, s]) => verifyEd25519(a, m, s))).toEqual(expected);
+  });
+
+  it("keeps every answer of a batch larger than the cache bound for ordered verification", async () => {
+    const native = vi.fn(() => true);
+    setNativeEd25519ForTesting(native);
+    const pool = vi.fn<AsyncEd25519Verify>(async () => false);
+    setNativeEd25519AsyncForTesting(pool);
+    const [a, m, s] = valid();
+    // 4,097 distinct signatures that pass rules 1–3 (only the low bytes of S change).
+    const cases = Array.from({ length: 4097 }, (_, i) => {
+      const sig = Uint8Array.from(s);
+      sig[32] = i & 0xff;
+      sig[33] = i >> 8;
+      return [a, m, sig] as const;
+    });
+    await prepareEd25519VerifyMany(inputs(cases));
+    expect(pool).toHaveBeenCalledTimes(4097);
+    expect(cases.every(([pk, msg, sig]) => !verifyEd25519(pk, msg, sig))).toBe(true);
+    expect(native).not.toHaveBeenCalled();
+  });
+
+  it("keeps a full batch's answers when part of it is prepared again", async () => {
+    const native = vi.fn(() => true);
+    setNativeEd25519ForTesting(native);
+    const pool = vi.fn<AsyncEd25519Verify>(async () => false);
+    setNativeEd25519AsyncForTesting(pool);
+    const [a, m, s] = valid();
+    const cases = Array.from({ length: 4097 }, (_, i) => {
+      const sig = Uint8Array.from(s);
+      sig[32] = i & 0xff;
+      sig[33] = i >> 8;
+      return [a, m, sig] as const;
+    });
+    await prepareEd25519VerifyMany(inputs(cases));
+    // A receive step prepares an uncovered run of the same batch once more.
+    await prepareEd25519VerifyMany(inputs(cases.slice(1, 3000)));
+    expect(pool).toHaveBeenCalledTimes(4097);
+    expect(cases.every(([pk, msg, sig]) => !verifyEd25519(pk, msg, sig))).toBe(true);
+    expect(native).not.toHaveBeenCalled();
+  });
+
+  it("keeps a full batch's answers when a run with a signature failing rules 1–3 is prepared again", async () => {
+    const native = vi.fn(() => true);
+    setNativeEd25519ForTesting(native);
+    const pool = vi.fn<AsyncEd25519Verify>(async () => false);
+    setNativeEd25519AsyncForTesting(pool);
+    const [a, m, s] = valid();
+    const cases = Array.from({ length: 4097 }, (_, i) => {
+      const sig = Uint8Array.from(s);
+      sig[32] = i & 0xff;
+      sig[33] = i >> 8;
+      return [a, m, sig] as const;
+    });
+    const highS = [a, m, fromHex(toHex(s).slice(0, 64) + L_LE)] as const; // fails rule 1
+    await prepareEd25519VerifyMany(inputs([cases[0]!, highS, ...cases.slice(1)]));
+    // The first uncovered run holds the rejected signature: it must evict nothing.
+    await prepareEd25519VerifyMany(inputs([cases[0]!, highS]));
+    expect(pool).toHaveBeenCalledTimes(4097);
+    expect(verifyEd25519(...highS)).toBe(false);
+    expect(cases.every(([pk, msg, sig]) => !verifyEd25519(pk, msg, sig))).toBe(true);
+    expect(native).not.toHaveBeenCalled();
+  });
+
+  it("checks a repeated signature once and answers every repeat from it", async () => {
+    const native = vi.fn(() => true);
+    setNativeEd25519ForTesting(native);
+    const pool = vi.fn<AsyncEd25519Verify>(async () => true);
+    setNativeEd25519AsyncForTesting(pool);
+    await prepareEd25519VerifyMany(inputs([valid(), valid()]));
+    expect([verifyEd25519(...valid()), verifyEd25519(...valid())]).toEqual([true, true]);
+    expect(pool).toHaveBeenCalledTimes(1);
+    expect(native).not.toHaveBeenCalled();
+    // Each answer serves only the occurrences it was prepared for.
+    expect(verifyEd25519(...valid())).toBe(true);
+    expect(native).toHaveBeenCalledTimes(1);
+  });
+
+  it("checks equal signature bytes over different messages each on the pool, in order", async () => {
+    const native = vi.fn(() => true);
+    setNativeEd25519ForTesting(native);
+    // The real pool's answers: valid for the signed message, invalid for the other.
+    const pool = vi.fn<AsyncEd25519Verify>(async (a, m, s) => verifyEd25519Noble(a, m, s));
+    setNativeEd25519AsyncForTesting(pool);
+    const [a, m, s] = valid();
+    const other = Uint8Array.from([...m, 1]);
+    await prepareEd25519VerifyMany(inputs([valid(), [a, other, s], valid()]));
+    expect(pool).toHaveBeenCalledTimes(2);
+    expect([verifyEd25519(a, m, s), verifyEd25519(a, other, s), verifyEd25519(a, m, s)]).toEqual([
+      true,
+      false,
+      true,
+    ]);
+    expect(native).not.toHaveBeenCalled();
+  });
+
+  it("uses WebCrypto in parallel where there is no sync native backend", async () => {
+    setNativeEd25519ForTesting(null);
+    const web = vi.fn<AsyncEd25519Verify>(async () => false);
+    setWebCryptoEd25519ForTesting(web);
+    await prepareEd25519VerifyMany(inputs([valid()]));
+    expect(web).toHaveBeenCalledTimes(1);
+    expect(verifyEd25519(...valid())).toBe(false);
+  });
+});

@@ -552,8 +552,12 @@ interface ResourceContext {
   /** The sequences requested in this data round, and those received. */
   expected: HaveVector;
   received: HaveVector;
-  /** Units pushed before the keys and chain were ready, applied in DATA_SYNC. */
-  early: Uint8Array[];
+  /**
+   * DATA_BATCHes pushed before the keys and chain were ready, applied in
+   * DATA_SYNC one batch at a time, so each batch's pre-verified signatures
+   * stay within the verifier's bounded answer cache.
+   */
+  early: (readonly Uint8Array[])[];
   lastHave: number;
   lastKeyRequest: number;
   missingEpochs: DataEpoch[];
@@ -1958,7 +1962,14 @@ export class SyncClient {
     const early = ctx.early;
     ctx.early = [];
     await this.#dataRound(ctx);
-    if (early.length > 0) await this.#onUnits(ctx, early);
+    // Each queued DATA_BATCH on its own (one transaction and one pre-verify
+    // pass each), but the round is judged once, after all of them: a batch
+    // that completes the round may leave a unit held for a later queued one.
+    // Likewise, Control is refreshed once for the whole drain.
+    let needControl = false;
+    for (const batch of early) if (await this.#onUnits(ctx, batch, true)) needControl = true;
+    if (needControl) this.#refreshControl(ctx);
+    await this.#roundCheck(ctx);
   }
 
   /** The offered Snapshot holds units we lack, we can load it, and we did not load it before. */
@@ -2517,7 +2528,16 @@ export class SyncClient {
     return out;
   }
 
-  async #onUnits(ctx: ResourceContext, units: readonly Uint8Array[]): Promise<void> {
+  /**
+   * Applies one DATA_BATCH. `drained`: one of the queued batches a drain
+   * applies; the caller then refreshes Control and judges the round once,
+   * and this returns whether the batch needs a Control refresh.
+   */
+  async #onUnits(
+    ctx: ResourceContext,
+    units: readonly Uint8Array[],
+    drained = false,
+  ): Promise<boolean> {
     const view = ctx.view;
     if (
       view === null ||
@@ -2526,8 +2546,8 @@ export class SyncClient {
       ctx.state === "CONTROL_SYNC" ||
       ctx.snapshotPending
     ) {
-      ctx.early.push(...units);
-      return;
+      ctx.early.push(units);
+      return false;
     }
     const R = ctx.binding.resourceId;
     let changed = false;
@@ -2544,16 +2564,24 @@ export class SyncClient {
     // One storage transaction for the whole DATA_BATCH (E-030l): nothing below
     // reports or advertises its units before it is durable.
     await ctx.binding.applier.transaction(async () => {
-      for (const bytes of units) {
-        let covered = false;
+      const seqs = units.map((bytes) => {
         try {
           const p = parseDataUnit(bytes).payload;
-          ctx.received = addSequence(ctx.received, p.actor, p.actorSeq);
-          covered = hasSequence(ctx.covered, p.actor, p.actorSeq);
+          return { actor: p.actor, seq: p.actorSeq };
         } catch {
-          // malformed: the applier reports it
+          return null; // malformed: the applier reports it
         }
-        if (!covered) {
+      });
+      // Every signature of the DATA_BATCH, covered (acceptCovered) or not
+      // (receiveBatch), is pre-verified in one pass; the ordered checks below
+      // use these answers, and receiveBatch finds its own already there.
+      await ctx.binding.applier.prepare(view, units);
+      for (const [i, bytes] of units.entries()) {
+        // A unit counts toward the round only once the ordered pass reaches
+        // it: a failure earlier in the batch leaves the rest unreceived.
+        const s = seqs[i];
+        if (s) ctx.received = addSequence(ctx.received, s.actor, s.seq);
+        if (!s || !hasSequence(ctx.covered, s.actor, s.seq)) {
           run.push(bytes);
           continue;
         }
@@ -2583,7 +2611,14 @@ export class SyncClient {
       ctx.binding.checkpointer?.noteChange();
       this.#refreshSection(ctx);
     }
+    if (drained) return needControl;
     if (needControl) this.#refreshControl(ctx);
+    await this.#roundCheck(ctx);
+    return false;
+  }
+
+  /** The data round got every unit it asked for: start the next one. */
+  async #roundCheck(ctx: ResourceContext): Promise<void> {
     if (
       ctx.state === "DATA_SYNC" &&
       ctx.expected.length > 0 &&

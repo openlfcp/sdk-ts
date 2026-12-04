@@ -1,0 +1,60 @@
+# The A§3.5 budget of C on a CI runner, enforced (a limit exceeded fails the
+# job): a synthetic 365-day year received cold into SQLite by 3 clients, the
+# median at most 15 s (the owner's 0.6 gate; 10 s is the target after 0.6;
+# this runner's speed varies about 1.6x between runs); history (units and
+# weekly Snapshots) at most 32 MiB; admission at most 5 s; cold connect of the
+# year at most 15 s by the median of 3 cold clients (owner-queue Q-32,
+# 2026-12-04; 10 s is the post-0.6 target); the cold clients' peak RSS at most
+# 350 MiB with capped V8 heap. The figures go to the job
+# summary. The two files run one after the other, so they do not share the
+# runner's CPUs.
+name: Service-control year
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * *"
+  push:
+    paths:
+      - .github/workflows/service-control-year.yml
+      - conformance/service-control/**
+      - packages/client/src/**
+      - packages/shared-objects/src/**
+      - packages/storage-node/src/**
+      - packages/wire/src/**
+
+permissions:
+  contents: read
+
+jobs:
+  year:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      LFCP_SC_YEAR: "365"
+      LFCP_SC_STORAGE: sqlite
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Cold receive of the year (SQLite, median of 3)
+        # bash -eo pipefail: a failing Vitest fails the step through tee.
+        shell: bash
+        run: pnpm exec vitest run --project sdk-ts conformance/service-control/cold-sync.test.ts | tee cold-sync.log
+      - name: History, admission and cold connect of the year
+        # bash -eo pipefail: a failing Vitest fails the step through tee.
+        shell: bash
+        run: pnpm exec vitest run --project sdk-ts conformance/service-control/year.test.ts | tee year.log
+      - name: Figures
+        if: always()
+        run: |
+          {
+            echo '```'
+            grep -h '^E-030' cold-sync.log year.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

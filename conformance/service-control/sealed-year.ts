@@ -3,6 +3,7 @@
 
 import {
   createDataUnit,
+  createSnapshot,
   type DataProfileHandler,
   DataUnitApplier,
   type DataUnitApplierOptions,
@@ -26,8 +27,12 @@ import {
   ServiceControlDataProfile,
   type ServiceControlSignerClass,
   serviceControlCodecFor,
+  serviceControlSnapshotCodec,
 } from "@openlfcp/shared-objects/service-control";
-import { InMemoryActorSequenceReservation } from "@openlfcp/storage";
+import {
+  InMemoryActorSequenceReservation,
+  InMemorySnapshotSequenceReservation,
+} from "@openlfcp/storage";
 import {
   type ChainResult,
   type ControlBody,
@@ -124,5 +129,25 @@ export async function sealedYear(days: number, snapshotEveryDays = 1) {
     });
     return { profile, applier };
   };
-  return { view, resourceId, sealed, client, year, root: ROOT, dek: DEK0 };
+  /**
+   * The root's (the plugin's) signed, encrypted Snapshot of `save` (a saved
+   * replica of C), covering the first `units` of the history.
+   */
+  const snapshot = async (save: Uint8Array, units: number) => {
+    const top = new Map<string, { principalId: PrincipalId; contiguous: bigint }>();
+    for (const u of year.units.slice(0, units))
+      top.set(toHex(u.signer), { principalId: u.signer, contiguous: BigInt(u.actorSeq) });
+    const created = await createSnapshot({
+      view,
+      controlHead: view.state.head,
+      publisher: ROOT,
+      dek: DEK0,
+      sequences: new InMemorySnapshotSequenceReservation(),
+      frontier: [...top.values()],
+      profile: serviceControlSnapshotCodec,
+      value: save,
+    });
+    return created.bytes;
+  };
+  return { view, resourceId, sealed, client, year, snapshot, root: ROOT, dek: DEK0 };
 }

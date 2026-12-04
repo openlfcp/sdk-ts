@@ -4,6 +4,15 @@ All eight `@openlfcp/*` packages are released together, at one version.
 Until 1.0, a minor version may change APIs; a patch version does not
 remove or rename any.
 
+## 0.6.1 — 2026-12-04
+
+A patch release for the bridge's cold admission of a Snapshot of C
+(service-control): each unit's change is decoded once and checked once, and
+`ServiceControlUnit.change` lets a caller that already decoded the Data Unit
+hand the decode to admission. A Snapshot names its carrying units by their
+current bytes, so a stale handed decode is checked anew as replay does. No
+export is removed or renamed.
+
 ## 0.6.0 — 2026-11-11
 
 A minor release for the MVP 0.5 bridge (sdk-ts tasks 503, 504 and 501): the

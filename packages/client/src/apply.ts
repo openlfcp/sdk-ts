@@ -11,7 +11,13 @@ import {
   type ResourceId,
   toHex,
 } from "@openlfcp/core";
-import { decryptDataUnit, deriveActorDataKey, type ResourceDEK } from "@openlfcp/crypto";
+import {
+  decryptDataUnit,
+  deriveActorDataKey,
+  holdPreparedEd25519,
+  type PreparedEd25519Hold,
+  type ResourceDEK,
+} from "@openlfcp/crypto";
 import type {
   DataUnitRow,
   DataUnitStatus,
@@ -29,16 +35,19 @@ import {
   type DataProfileCodec,
   type DataUnitCheckOptions,
   type DataUnitEquivocation,
+  type DataUnitPayload,
   type DataUnitQuarantined,
   dataUnitAad,
+  type Parsed,
   parseDataUnit,
+  prepareDataUnits,
   type ReceivedDataUnit,
   receiveDataUnit,
 } from "@openlfcp/wire";
 import { decodeDeterministic } from "@openlfcp/wire/cbor";
 import { EngineGuard, isEngineTrap, unitItem } from "./engine-guard.js";
 import { ReceiveBatchStorage } from "./receive-batch.js";
-import { dataUnitRow, StoredSeenUnits } from "./storage.js";
+import { dataUnitRow, dataUnitRowOf, StoredSeenUnits } from "./storage.js";
 
 /**
  * Applying received Data Units to the Resource's Data Profile (LFCP-033).
@@ -334,6 +343,13 @@ const HELD =
 const CRASHED =
   "this unit crashed the profile engine twice, applied alone; it is not applied again on this device (local only)";
 
+/** A unit of a received run: its bytes, its place, and its parse when the bytes parse. */
+type Unit = {
+  readonly index: number;
+  readonly bytes: Uint8Array;
+  readonly parsed: Parsed<DataUnitPayload> | undefined;
+};
+
 /** An accepted unit, with the control_ref its bytes name. */
 type Accepted = Extract<ReceivedDataUnit<unknown>, { kind: "accepted" }> & {
   readonly controlHead?: ControlRecordId;
@@ -362,14 +378,19 @@ export class DataUnitApplier {
   readonly #guard: EngineGuard;
   /** Units quarantined by the crash-loop breaker at this start, not yet reported. */
   #crashed: DataUnitId[] = [];
+  /** The open receive batch's hold on its pre-verified answers (#held). */
+  #hold: PreparedEd25519Hold | undefined;
+  /** How many calls share #hold (the storage batch's depth). */
+  #holdDepth = 0;
 
   constructor(options: DataUnitApplierOptions) {
     this.#options = options;
     this.#handlers = new Map(options.handlers.map((h) => [h.dataProfile, h]));
     this.#storage = new ReceiveBatchStorage(options.storage);
     this.#seen = new StoredSeenUnits(this.#storage);
-    // The crash-loop record must be durable before the engine runs: not batched.
-    this.#guard = new EngineGuard(options.storage, "units");
+    // The crash-loop record must be durable before the engine runs: written
+    // directly. Its removal may go with the batch's rows (EngineGuard).
+    this.#guard = new EngineGuard(options.storage, "units", this.#storage);
   }
 
   /** Once per Resource: a leftover apply record becomes suspects; second-time crashers are quarantined. */
@@ -390,10 +411,13 @@ export class DataUnitApplier {
     await this.#write(writes);
   }
 
-  /** The unit's ID from its bytes, or undefined when they do not parse (reported by the LFCP checks). */
-  #idOf(bytes: Uint8Array): DataUnitId | undefined {
+  /**
+   * The unit parsed once for the whole receive path, or undefined when its
+   * bytes do not parse (the LFCP checks report that, parsing them again).
+   */
+  #parse(bytes: Uint8Array): Parsed<DataUnitPayload> | undefined {
     try {
-      return parseDataUnit(bytes).signed.id as unknown as DataUnitId;
+      return parseDataUnit(bytes);
     } catch {
       return undefined;
     }
@@ -419,7 +443,28 @@ export class DataUnitApplier {
    * a Data Unit: received content is applied, not re-sent as local work.
    */
   receive(view: ControlView, bytes: Uint8Array): Promise<ApplyOutcome> {
-    return this.#storage.batch(() => this.#receive(view, bytes));
+    return this.#held(() => this.#receive(view, bytes, this.#parse(bytes)));
+  }
+
+  /**
+   * Pre-verifies, in parallel off the main thread, the signatures of units
+   * that receive, receiveBatch or acceptCovered are about to check in
+   * order; those checks use the answers and give the same outcomes. Never
+   * throws; changes no state.
+   */
+  async prepare(view: ControlView, units: readonly Uint8Array[]): Promise<void> {
+    await this.#prepare(
+      view,
+      units.map((bytes) => this.#parse(bytes)),
+    );
+  }
+
+  #prepare(view: ControlView, parsed: readonly (Parsed<DataUnitPayload> | undefined)[]) {
+    return prepareDataUnits(
+      view,
+      parsed.filter((p) => p !== undefined),
+      this.#hold,
+    );
   }
 
   /**
@@ -433,17 +478,42 @@ export class DataUnitApplier {
    * to run concurrently on one applier.
    */
   transaction<T>(call: () => Promise<T>): Promise<T> {
-    return this.#storage.batch(call);
+    return this.#held(call);
   }
 
-  async #receive(view: ControlView, bytes: Uint8Array): Promise<ApplyOutcome> {
+  /**
+   * One storage batch that keeps the signatures pre-verified inside it
+   * until it ends: a release of held units pre-verifies again, and must not
+   * drop answers the batch's ordered checks have not used yet. A nested or
+   * overlapping call joins the open storage batch and shares its hold, which
+   * ends when the last of them does, as the storage batch commits.
+   */
+  async #held<T>(call: () => Promise<T>): Promise<T> {
+    this.#hold ??= holdPreparedEd25519();
+    this.#holdDepth += 1;
+    try {
+      return await this.#storage.batch(call);
+    } finally {
+      this.#holdDepth -= 1;
+      if (this.#holdDepth === 0) {
+        this.#hold?.release();
+        this.#hold = undefined;
+      }
+    }
+  }
+
+  async #receive(
+    view: ControlView,
+    bytes: Uint8Array,
+    parsed: Parsed<DataUnitPayload> | undefined,
+  ): Promise<ApplyOutcome> {
     const R = view.state.resourceId;
     await this.#recover(R);
-    const id = this.#idOf(bytes);
+    const id = parsed?.signed.id as unknown as DataUnitId | undefined;
     if (id !== undefined && this.#guard.suspicion(R, unitItem(id)) === 2)
       return this.#crashOutcome(id);
     return this.#guard.run(R, id === undefined ? [] : [unitItem(id)], async () => {
-      const v = await this.#verify(view, bytes);
+      const v = await this.#verify(view, bytes, parsed);
       if ("outcome" in v) return v.outcome;
       return v.r.kind === "accepted"
         ? this.#apply(view, v.handler, v.r)
@@ -463,47 +533,47 @@ export class DataUnitApplier {
    * applied, so its exclusion sees them.
    */
   receiveBatch(view: ControlView, units: readonly Uint8Array[]): Promise<ApplyOutcome[]> {
-    return this.#storage.batch(() => this.#receiveRun(view, units));
+    return this.#held(() => this.#receiveRun(view, units));
   }
 
   async #receiveRun(view: ControlView, units: readonly Uint8Array[]): Promise<ApplyOutcome[]> {
     const handler = this.#handlers.get(view.state.dataProfile);
     const outcomes: ApplyOutcome[] = [];
+    const all = units.map((bytes) => this.#parse(bytes));
+    // The signatures are checked in parallel off the main thread first; the
+    // checks below still run in order and use those answers.
+    await this.#prepare(view, all);
     if (handler?.applyBatch === undefined) {
-      for (const bytes of units) outcomes.push(await this.receive(view, bytes));
+      for (const [index, bytes] of units.entries())
+        outcomes.push(await this.#storage.batch(() => this.#receive(view, bytes, all[index])));
       return outcomes;
     }
     // Units that crashed the engine before go alone (receive), after the batch.
     const R = view.state.resourceId;
     await this.#recover(R);
-    const batch: { index: number; bytes: Uint8Array }[] = [];
-    const alone: { index: number; bytes: Uint8Array }[] = [];
+    const batch: Unit[] = [];
+    const alone: Unit[] = [];
     for (const [index, bytes] of units.entries()) {
-      const id = this.#idOf(bytes);
+      const parsed = all[index];
+      const id = parsed?.signed.id as unknown as DataUnitId | undefined;
       if (id !== undefined && this.#guard.suspicion(R, unitItem(id)) > 0)
-        alone.push({ index, bytes });
-      else batch.push({ index, bytes });
+        alone.push({ index, bytes, parsed });
+      else batch.push({ index, bytes, parsed });
     }
-    const items = batch.flatMap(({ bytes }) => {
-      const id = this.#idOf(bytes);
-      return id === undefined ? [] : [unitItem(id)];
-    });
-    const done = await this.#guard.run(R, items, () =>
-      this.#receiveBatch(
-        view,
-        handler,
-        batch.map((b) => b.bytes),
-      ),
+    const items = batch.flatMap(({ parsed }) =>
+      parsed === undefined ? [] : [unitItem(parsed.signed.id as unknown as DataUnitId)],
     );
+    const done = await this.#guard.run(R, items, () => this.#receiveBatch(view, handler, batch));
     for (const [k, { index }] of batch.entries()) outcomes[index] = done[k] as ApplyOutcome;
-    for (const { index, bytes } of alone) outcomes[index] = await this.receive(view, bytes);
+    for (const { index, bytes, parsed } of alone)
+      outcomes[index] = await this.#storage.batch(() => this.#receive(view, bytes, parsed));
     return outcomes;
   }
 
   async #receiveBatch(
     view: ControlView,
     handler: DataProfileHandler<unknown>,
-    units: readonly Uint8Array[],
+    units: readonly Unit[],
   ): Promise<ApplyOutcome[]> {
     const outcomes: ApplyOutcome[] = [];
     let staged: { index: number; r: Accepted }[] = [];
@@ -513,8 +583,8 @@ export class DataUnitApplier {
       for (const [index, outcome] of await this.#applyStaged(view, handler, batch))
         outcomes[index] = outcome;
     };
-    for (const [index, bytes] of units.entries()) {
-      const v = await this.#verify(view, bytes);
+    for (const [index, { bytes, parsed }] of units.entries()) {
+      const v = await this.#verify(view, bytes, parsed);
       if ("outcome" in v) outcomes[index] = v.outcome;
       else if (v.r.kind === "accepted") staged.push({ index, r: v.r });
       else {
@@ -530,18 +600,17 @@ export class DataUnitApplier {
   async #verify(
     view: ControlView,
     bytes: Uint8Array,
+    parsed: Parsed<DataUnitPayload> | undefined,
   ): Promise<
     | { readonly outcome: ApplyOutcome }
     | { readonly handler: DataProfileHandler<unknown>; readonly r: ReceivedDataUnit<unknown> }
   > {
     const dataProfile = view.state.dataProfile;
     let row: DataUnitRow | undefined;
-    try {
-      row = dataUnitRow(bytes);
+    if (parsed !== undefined) {
+      row = dataUnitRowOf(parsed);
       this.#seen.expect(row);
-    } catch {
-      row = undefined; // receiveDataUnit reports it as MALFORMED_MESSAGE
-    }
+    } // else receiveDataUnit reports it as MALFORMED_MESSAGE
     const handler = this.#handlers.get(dataProfile);
     if (handler === undefined)
       return { outcome: await this.#unsupported(view, bytes, dataProfile) };
@@ -554,6 +623,7 @@ export class DataUnitApplier {
       ...this.#options,
       seen: this.#seen,
       profile: codec,
+      ...(parsed === undefined ? {} : { parsed }),
     });
     // A decode that trapped the engine is not this unit's local failure.
     if (r.kind === "local-failure" && isEngineTrap(r.error)) throw r.error;
@@ -679,10 +749,14 @@ export class DataUnitApplier {
     const byPrevious = new Map(staged.map(({ index, r }) => [toHex(r.unitId), index]));
     const held = await this.#storage.dataUnits.withStatus(view.state.resourceId, "held");
     const releasedFor = new Map<number, ApplyOutcome[]>();
-    for (const h of held) {
-      const previous = parseDataUnit(h.bytes).payload.prevDataUnitId;
+    const heldParsed = held.map((h) => ({ h, parsed: parseDataUnit(h.bytes) }));
+    const candidates = heldParsed.flatMap(({ h, parsed }) => {
+      const previous = parsed.payload.prevDataUnitId;
       const owner = previous === null ? undefined : byPrevious.get(toHex(previous));
-      if (owner === undefined) continue;
+      return owner === undefined ? [] : [{ h, parsed, owner }];
+    });
+    await this.#prepareReleases(view, [...byPrevious.keys()], heldParsed);
+    for (const { h, owner } of candidates) {
       if ((await this.#storage.dataUnits.get(h.unitId))?.status !== "held") continue;
       releasedFor.set(owner, [
         ...(releasedFor.get(owner) ?? []),
@@ -697,6 +771,36 @@ export class DataUnitApplier {
         Object.freeze({ ...outcome, released: Object.freeze([...outcome.released, ...extra]) }),
       ];
     });
+  }
+
+  /**
+   * Before held units are released (received again, in order): their
+   * signatures were checked, and the pre-verified answers used, when they
+   * were held. Checks every held unit linked above `roots` (transitively)
+   * again together, in parallel, so the ordered checks of the release use
+   * those answers. Changes no outcome.
+   */
+  async #prepareReleases(
+    view: ControlView,
+    roots: readonly string[],
+    held: readonly { readonly parsed: Parsed<DataUnitPayload> }[],
+  ): Promise<void> {
+    const above = new Map<string, Parsed<DataUnitPayload>[]>();
+    for (const { parsed } of held) {
+      const previous = parsed.payload.prevDataUnitId;
+      if (previous === null) continue;
+      const list = above.get(toHex(previous));
+      if (list === undefined) above.set(toHex(previous), [parsed]);
+      else list.push(parsed);
+    }
+    const chain: Parsed<DataUnitPayload>[] = [];
+    const queue = [...roots];
+    for (let id = queue.pop(); id !== undefined; id = queue.pop())
+      for (const parsed of above.get(id) ?? []) {
+        chain.push(parsed);
+        queue.push(toHex(parsed.signed.id));
+      }
+    if (chain.length > 0) await this.#prepare(view, chain);
   }
 
   /** An accepted unit the profile refused: never merged. */
@@ -761,9 +865,13 @@ export class DataUnitApplier {
         )
       : [];
     const released: ApplyOutcome[] = [];
+    const heldAbove = next
+      .filter((u) => u.status === "held")
+      .map((held) => ({ held, parsed: parseDataUnit(held.bytes) }));
+    await this.#prepareReleases(view, [toHex(r.unitId)], heldAbove);
     // Only a held unit whose previous names the unit just accepted can link now.
-    for (const held of next.filter((u) => u.status === "held")) {
-      const previous = parseDataUnit(held.bytes).payload.prevDataUnitId;
+    for (const { held, parsed } of heldAbove) {
+      const previous = parsed.payload.prevDataUnitId;
       if (previous === null || !bytesEqual(previous, r.unitId)) continue;
       // A retry above may already have released it.
       if ((await this.#storage.dataUnits.get(held.unitId))?.status !== "held") continue;
@@ -1021,7 +1129,7 @@ export class DataUnitApplier {
    * authorized Snapshot and was never received. A replay is a duplicate.
    */
   acceptCovered(view: ControlView, bytes: Uint8Array): Promise<ApplyOutcome> {
-    return this.#storage.batch(() => this.#acceptCovered(view, bytes));
+    return this.#held(() => this.#acceptCovered(view, bytes));
   }
 
   async #acceptCovered(view: ControlView, bytes: Uint8Array): Promise<ApplyOutcome> {
@@ -1065,9 +1173,13 @@ export class DataUnitApplier {
       actorSequence(2n ** 64n - 1n),
     );
     const released: ApplyOutcome[] = [];
+    const heldAbove = next
+      .filter((u) => u.status === "held")
+      .map((held) => ({ held, parsed: parseDataUnit(held.bytes) }));
+    await this.#prepareReleases(view, [toHex(c.unitId)], heldAbove);
     // Only a held unit whose previous names the unit just accepted can link now.
-    for (const held of next.filter((u) => u.status === "held")) {
-      const previous = parseDataUnit(held.bytes).payload.prevDataUnitId;
+    for (const { held, parsed } of heldAbove) {
+      const previous = parsed.payload.prevDataUnitId;
       if (previous === null || !bytesEqual(previous, c.unitId)) continue;
       // A retry above may already have released it.
       if ((await this.#storage.dataUnits.get(held.unitId))?.status !== "held") continue;

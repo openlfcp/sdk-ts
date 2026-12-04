@@ -1,5 +1,6 @@
 import {
   type ControlRecordId,
+  type DataUnitId,
   dataEpoch,
   hash32,
   type ResourceId,
@@ -555,6 +556,344 @@ describe("SyncClient (LFCP-039a) on a fake server", () => {
       expect(owner.sync.resourceState(chain.R)).toBe("LIVE");
       expect(server.sockets).toHaveLength(1);
     }
+  });
+
+  it("pre-verifies each DATA_BATCH in one pass, and queued batches one at a time (E-030p2)", async () => {
+    const server = new FakeServer();
+    const clock = { t: 0 };
+    const chain = chainFor(208);
+    const owner = client(OWNER, server, clock);
+    await ownerState(owner, chain);
+    const v = chain.view();
+    const remote = new InMemoryLfcpStorage();
+    const base = { view: v, controlHead: v.state.head, actor: OWNER.signer, dek: DEK0 };
+    const u: Uint8Array[] = [];
+    let previousUnitId: DataUnitId | null = null;
+    for (const value of ["one", "two", "three", "four"]) {
+      const q: { bytes: Uint8Array; unitId: DataUnitId } = await createQueuedDataUnit(remote, {
+        ...base,
+        profile: TEXT,
+        previousUnitId,
+        value,
+      });
+      u.push(q.bytes);
+      previousUnitId = q.unitId;
+    }
+    const [u1, u2, u3, u4] = u as [Uint8Array, Uint8Array, Uint8Array, Uint8Array];
+    const covered = [{ principalId: OWNER.signer.descriptor.principalId, contiguous: 1n }];
+    const snapshot = await createSnapshot({
+      ...base,
+      publisher: OWNER.signer,
+      frontier: covered,
+      profile: TEXT,
+      value: "snap",
+      sequences: new InMemorySnapshotSequenceReservation(),
+    });
+    hostOf(server, chain, u);
+    const answer = server.onMessage;
+    server.onMessage = (m, sv) => {
+      if (m.type === "RESOURCE_OPEN") {
+        sv.reply(m, "RESOURCE_OPENED", {
+          resourceId: chain.R,
+          heads: [{ seq: v.state.seq, recordId: v.state.head }],
+          haves: [{ principalId: OWNER.signer.descriptor.principalId, contiguous: 4n }],
+          snapshot: { snapshotId: snapshot.snapshotId, dataEpoch: 0n, frontier: covered },
+        });
+        return [];
+      }
+      if (m.type === "SNAPSHOT_GET") {
+        // Two DATA_BATCHes pushed while the Snapshot is outstanding wait in the queue.
+        sv.push(createMessage("DATA_BATCH", { resourceId: chain.R, objects: [u3] }));
+        sv.push(createMessage("DATA_BATCH", { resourceId: chain.R, objects: [u4] }));
+        sv.reply(m, "SNAPSHOT", { resourceId: chain.R, snapshot: snapshot.bytes });
+        return [];
+      }
+      if (m.type === "DATA_GET") {
+        // A covered unit between uncovered ones.
+        sv.reply(m, "DATA_BATCH", { resourceId: chain.R, objects: [u2, u1, u3, u4] });
+        return [];
+      }
+      return answer(m, sv);
+    };
+    const binding = owner.binding(chain.R);
+    const { applier } = binding;
+    const log: string[] = [];
+    const prepare = applier.prepare.bind(applier);
+    const receiveBatch = applier.receiveBatch.bind(applier);
+    const acceptCovered = applier.acceptCovered.bind(applier);
+    applier.prepare = (view, units) => {
+      log.push(`prepare:${units.length}`);
+      return prepare(view, units);
+    };
+    applier.receiveBatch = (view, units) => {
+      log.push(`receiveBatch:${units.length}`);
+      return receiveBatch(view, units);
+    };
+    applier.acceptCovered = (view, bytes) => {
+      log.push("acceptCovered");
+      return acceptCovered(view, bytes);
+    };
+    owner.sync.open({
+      ...binding,
+      snapshot: { codec: TEXT, load: () => undefined, current: () => "" },
+    } as never);
+    owner.sync.start();
+    await settle(300);
+    await owner.sync.idle();
+    expect(log).toEqual([
+      // The queued batches, each on its own.
+      "prepare:1",
+      "receiveBatch:1",
+      "prepare:1",
+      "receiveBatch:1",
+      // The DATA_BATCH: every signature in one pass, then the checks in order.
+      "prepare:4",
+      "receiveBatch:1",
+      "acceptCovered",
+      "receiveBatch:2",
+    ]);
+    expect(owner.merged).toEqual(["two", "three", "four"]);
+    expect(owner.sync.resourceState(chain.R)).toBe("LIVE");
+  });
+
+  it("does not count a DATA_BATCH's unprocessed suffix toward the data round (E-030p2)", async () => {
+    const server = new FakeServer();
+    const clock = { t: 0 };
+    const chain = chainFor(210);
+    const owner = client(OWNER, server, clock);
+    await ownerState(owner, chain);
+    const v = chain.view();
+    const remote = new InMemoryLfcpStorage();
+    const base = { view: v, controlHead: v.state.head, actor: OWNER.signer, dek: DEK0 };
+    const u: Uint8Array[] = [];
+    let previousUnitId: DataUnitId | null = null;
+    for (const value of ["one", "two", "three", "four"]) {
+      const q: { bytes: Uint8Array; unitId: DataUnitId } = await createQueuedDataUnit(remote, {
+        ...base,
+        profile: TEXT,
+        previousUnitId,
+        value,
+      });
+      u.push(q.bytes);
+      previousUnitId = q.unitId;
+    }
+    const [u1, u2, u3, u4] = u as [Uint8Array, Uint8Array, Uint8Array, Uint8Array];
+    const covered = [{ principalId: OWNER.signer.descriptor.principalId, contiguous: 1n }];
+    const snapshot = await createSnapshot({
+      ...base,
+      publisher: OWNER.signer,
+      frontier: covered,
+      profile: TEXT,
+      value: "snap",
+      sequences: new InMemorySnapshotSequenceReservation(),
+    });
+    hostOf(server, chain, u);
+    const answer = server.onMessage;
+    server.onMessage = (m, sv) => {
+      if (m.type === "RESOURCE_OPEN") {
+        sv.reply(m, "RESOURCE_OPENED", {
+          resourceId: chain.R,
+          heads: [{ seq: v.state.seq, recordId: v.state.head }],
+          haves: [{ principalId: OWNER.signer.descriptor.principalId, contiguous: 4n }],
+          snapshot: { snapshotId: snapshot.snapshotId, dataEpoch: 0n, frontier: covered },
+        });
+        return [];
+      }
+      if (m.type === "SNAPSHOT_GET") {
+        sv.reply(m, "SNAPSHOT", { resourceId: chain.R, snapshot: snapshot.bytes });
+        return [];
+      }
+      if (m.type === "DATA_GET") {
+        // The first uncovered run fails before the covered u1; an empty
+        // DATA_BATCH follows.
+        sv.reply(m, "DATA_BATCH", { resourceId: chain.R, objects: [u2, u1, u3, u4] });
+        sv.push(createMessage("DATA_BATCH", { resourceId: chain.R, objects: [] }));
+        return [];
+      }
+      return answer(m, sv);
+    };
+    const binding = owner.binding(chain.R);
+    binding.applier.receiveBatch = async () => {
+      throw new Error("temporary storage failure");
+    };
+    owner.sync.open({
+      ...binding,
+      snapshot: { codec: TEXT, load: () => undefined, current: () => "" },
+    } as never);
+    owner.sync.start();
+    await settle(300);
+    await owner.sync.idle();
+    expect(owner.merged).toEqual([]);
+    // u1, u3 and u4 were never processed: the round stays open.
+    expect(owner.sync.resourceState(chain.R)).toBe("DATA_SYNC");
+  });
+
+  it("judges the data round once after draining queued DATA_BATCHes (E-030p2 F4)", async () => {
+    const server = new FakeServer();
+    const clock = { t: 0 };
+    const chain = chainFor(209);
+    const owner = client(OWNER, server, clock);
+    await ownerState(owner, chain);
+    const v = chain.view();
+    const remote = new InMemoryLfcpStorage();
+    const base = { view: v, controlHead: v.state.head, actor: OWNER.signer, dek: DEK0 };
+    const u: Uint8Array[] = [];
+    let previousUnitId: DataUnitId | null = null;
+    for (const value of ["one", "two", "three"]) {
+      const q: { bytes: Uint8Array; unitId: DataUnitId } = await createQueuedDataUnit(remote, {
+        ...base,
+        profile: TEXT,
+        previousUnitId,
+        value,
+      });
+      u.push(q.bytes);
+      previousUnitId = q.unitId;
+    }
+    const [u1, u2, u3] = u as [Uint8Array, Uint8Array, Uint8Array];
+    const covered = [{ principalId: OWNER.signer.descriptor.principalId, contiguous: 1n }];
+    const snapshot = await createSnapshot({
+      ...base,
+      publisher: OWNER.signer,
+      frontier: covered,
+      profile: TEXT,
+      value: "snap",
+      sequences: new InMemorySnapshotSequenceReservation(),
+    });
+    hostOf(server, chain, u);
+    const answer = server.onMessage;
+    server.onMessage = (m, sv) => {
+      if (m.type === "RESOURCE_OPEN") {
+        // The server announces 1 and 3; 2 arrives later, in its own DATA_BATCH.
+        sv.reply(m, "RESOURCE_OPENED", {
+          resourceId: chain.R,
+          heads: [{ seq: v.state.seq, recordId: v.state.head }],
+          haves: [
+            {
+              principalId: OWNER.signer.descriptor.principalId,
+              contiguous: 1n,
+              ranges: [[3n, 3n]],
+            },
+          ],
+          snapshot: { snapshotId: snapshot.snapshotId, dataEpoch: 0n, frontier: covered },
+        });
+        return [];
+      }
+      if (m.type === "SNAPSHOT_GET") {
+        // Pushed while the Snapshot is outstanding, so they wait in the queue.
+        sv.push(createMessage("DATA_BATCH", { resourceId: chain.R, objects: [u1, u3] }));
+        sv.push(createMessage("DATA_BATCH", { resourceId: chain.R, objects: [u2] }));
+        sv.reply(m, "SNAPSHOT", { resourceId: chain.R, snapshot: snapshot.bytes });
+        return [];
+      }
+      if (m.type === "DATA_GET") return []; // the queued batches already hold everything
+      return answer(m, sv);
+    };
+    const binding = owner.binding(chain.R);
+    owner.sync.open({
+      ...binding,
+      snapshot: { codec: TEXT, load: () => undefined, current: () => "" },
+    } as never);
+    owner.sync.start();
+    await settle(300);
+    await owner.sync.idle();
+    // The first queued batch completes the round with 3 held for 2; the round
+    // is judged after the second, so 3 is not asked for again.
+    expect(
+      server.of("DATA_GET").map((m) => m.body.ranges.map((r) => [Number(r.start), Number(r.end)])),
+    ).toEqual([
+      [
+        [1, 1],
+        [3, 3],
+      ],
+    ]);
+    expect(owner.merged).toEqual(["two", "three"]);
+    expect(owner.sync.resourceState(chain.R)).toBe("LIVE");
+  });
+
+  it("refreshes Control once for queued DATA_BATCHes that each miss a Control dependency (E-030p2 F2)", async () => {
+    const server = new FakeServer();
+    const clock = { t: 0 };
+    const chain = chainFor(210);
+    const owner = client(OWNER, server, clock);
+    await ownerState(owner, chain);
+    const v = chain.view(); // what the client has: Genesis only
+    const remote = new InMemoryLfcpStorage();
+    const base = { view: v, controlHead: v.state.head, actor: OWNER.signer, dek: DEK0 };
+    const u1 = await createQueuedDataUnit(remote, {
+      ...base,
+      profile: TEXT,
+      previousUnitId: null,
+      value: "one",
+    });
+    // BOB's grant is in a record the server never announces, so BOB's units
+    // miss a Control dependency on this client.
+    chain.add({
+      type: "CAPABILITY_GRANT",
+      subject: BOB.signer.descriptor,
+      abilities: [1n, 2n],
+      delegable: [],
+    });
+    const later = chain.view();
+    const bobBase = { view: later, controlHead: later.state.head, actor: BOB.signer, dek: DEK0 };
+    const b1 = await createQueuedDataUnit(new InMemoryLfcpStorage(), {
+      ...bobBase,
+      profile: TEXT,
+      previousUnitId: null,
+      value: "b1",
+    });
+    const b2 = await createQueuedDataUnit(new InMemoryLfcpStorage(), {
+      ...bobBase,
+      profile: TEXT,
+      previousUnitId: null,
+      value: "b2",
+    });
+    const covered = [{ principalId: OWNER.signer.descriptor.principalId, contiguous: 1n }];
+    const snapshot = await createSnapshot({
+      ...base,
+      publisher: OWNER.signer,
+      frontier: covered,
+      profile: TEXT,
+      value: "snap",
+      sequences: new InMemorySnapshotSequenceReservation(),
+    });
+    hostOf(server, chain, [u1.bytes]);
+    const answer = server.onMessage;
+    server.onMessage = (m, sv) => {
+      if (m.type === "RESOURCE_OPEN") {
+        sv.reply(m, "RESOURCE_OPENED", {
+          resourceId: chain.R,
+          heads: [{ seq: v.state.seq, recordId: v.state.head }],
+          haves: covered,
+          snapshot: { snapshotId: snapshot.snapshotId, dataEpoch: 0n, frontier: covered },
+        });
+        return [];
+      }
+      if (m.type === "SNAPSHOT_GET") {
+        // Pushed while the Snapshot is outstanding, so they wait in the queue.
+        sv.push(createMessage("DATA_BATCH", { resourceId: chain.R, objects: [b1.bytes] }));
+        sv.push(createMessage("DATA_BATCH", { resourceId: chain.R, objects: [b2.bytes] }));
+        sv.reply(m, "SNAPSHOT", { resourceId: chain.R, snapshot: snapshot.bytes });
+        return [];
+      }
+      if (m.type === "CONTROL_HAVE") return []; // counted, not answered
+      return answer(m, sv);
+    };
+    const binding = owner.binding(chain.R);
+    owner.sync.open({
+      ...binding,
+      snapshot: { codec: TEXT, load: () => undefined, current: () => "" },
+    } as never);
+    owner.sync.start();
+    await settle(300);
+    await owner.sync.idle();
+    const rejected = owner.events.filter(
+      (e) =>
+        e.type === "unit" &&
+        e.outcome.kind === "rejected" &&
+        e.outcome.wireCode === "MISSING_DEPENDENCY",
+    );
+    expect(rejected).toHaveLength(2);
+    expect(server.of("CONTROL_HAVE")).toHaveLength(1);
   });
 
   it("fetches missing ranges when the server's Have is ahead while LIVE (§69)", async () => {

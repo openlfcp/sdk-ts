@@ -12,6 +12,7 @@ import {
   type CheckedChange,
   changeDependencyCount,
   checkChange,
+  checkedChange,
   checkSaveHeader,
   frameChange,
   frameSnapshot,
@@ -39,6 +40,7 @@ import {
   type ServiceControlOptions,
   type ServiceControlWriter,
   type ServiceControlWriterClass,
+  serviceControlActorHex,
 } from "./admission.js";
 import { isObject, ScReader } from "./reader.js";
 import {
@@ -58,6 +60,12 @@ import { applyServiceControlIntent, type ServiceControlIntent } from "./write.js
 /** Wire authorization, decryption and the signer's class at control_ref happen before this boundary. */
 export interface ServiceControlUnit extends ServiceControlWriter {
   readonly bytes: Uint8Array;
+  /**
+   * A§3.5 (E-030): the change checkChange returned for `bytes`, when the
+   * caller has it (the unit's decode): admission takes it without checking
+   * the bytes again. Not kept with the unit.
+   */
+  readonly change?: CheckedChange;
 }
 
 /** One value `requests[rid]` held in C's admitted history (ServiceControlReplica.requestHistory). */
@@ -116,7 +124,13 @@ const refusal = (
  * slice and the engine's batch for it are what a cold client holds beyond the replica, so its
  * peak memory does not grow with the length of C's history.
  */
-const SNAPSHOT_SLICE = 512;
+const SNAPSHOT_SLICE = 64;
+/**
+ * The shadow's undo log while a Snapshot's history is admitted: each entry keeps a change's
+ * decode, and the default window (256) of them was promoted to V8's old generation and cost
+ * ~70 MiB of peak RSS at 365 days. A change forked deeper than this is judged on the engine.
+ */
+const SNAPSHOT_SHADOW_WINDOW = 32;
 
 const copyOptions = (o: ServiceControlOptions): ServiceControlOptions => ({
   resource: o.resource.slice() as ResourceId,
@@ -158,14 +172,14 @@ export class ServiceControlReplica {
   }
 
   /** `engine`: ServiceControlAdmissionMode.engine (fromSave). */
-  private constructor(options: ServiceControlOptions, engine?: A.Doc<unknown>) {
+  private constructor(options: ServiceControlOptions, engine?: A.Doc<unknown>, window?: number) {
     this.#options = copyOptions(options);
     // Validate raw ID lengths.
     deriveServiceControlActorId(options.resource, options.root);
     deriveServiceControlActorId(options.resource, options.genesisSigner);
     this.#admission = new ServiceControlAdmission(
       this.#options,
-      engine === undefined ? {} : { engine },
+      engine === undefined ? {} : { engine, ...(window === undefined ? {} : { window }) },
     );
   }
 
@@ -217,6 +231,8 @@ export class ServiceControlReplica {
     // change of the Snapshot (refusing bytes it cannot admit), a slice at a time, keeping no decode.
     const byHash = new Map<string, ServiceControlUnit>();
     for (const unit of verifiedUnits) {
+      // The unit is named by its current bytes, as replay names it: a decode handed with it may be
+      // stale (the buffer changed since), and replay then checks the bytes anew.
       const hash = refusedChangeHash(unit.bytes);
       if (hash !== undefined) byHash.set(hash, unit);
     }
@@ -243,7 +259,7 @@ export class ServiceControlReplica {
     // A§3.5 (E-030): the loaded document is the engine's from the start, not built again from
     // the admitted changes; admission reads it at each change's heads. Admitted in full, it holds
     // exactly the admitted history.
-    const replica = new ServiceControlReplica(options, loaded);
+    const replica = new ServiceControlReplica(options, loaded, SNAPSHOT_SHADOW_WINDOW);
     // Admitted in causal slices (getAllChanges orders them so): the decodes of one slice are all
     // a slice holds, not the whole history at once.
     let error: ServiceControlRefusal | undefined;
@@ -280,7 +296,8 @@ export class ServiceControlReplica {
   }
 
   receive(plaintext: Uint8Array, writer: ServiceControlWriter): ServiceControlReceiveResult {
-    return this.receiveChanges([{ ...writer, bytes: unframeChange(plaintext).bytes }]);
+    const change = unframeChange(plaintext);
+    return this.receiveChanges([{ ...writer, bytes: change.bytes, change }]);
   }
 
   /**
@@ -325,12 +342,14 @@ export class ServiceControlReplica {
     for (const unit of units) {
       let change: CheckedChange | undefined;
       try {
-        change = checkChange(unit.bytes);
+        // A§3.5 (E-030): the change the unit's decode checked is taken as it is, not walked again.
+        const { change: checked, ...writer } = unit;
+        change = checkedChange(unit.bytes, checked);
         checkServiceControlUnit(change, unit, this.#options);
         if (!pending.has(change.hash))
           pending.set(change.hash, {
             change,
-            unit: { ...unit, signer: unit.signer.slice() as PrincipalId, bytes: change.bytes },
+            unit: { ...writer, signer: unit.signer.slice() as PrincipalId, bytes: change.bytes },
           });
       } catch (e) {
         if (isWasmTrap(e)) throw e;
@@ -422,8 +441,9 @@ export class ServiceControlReplica {
     }
     if (bytes === undefined) return null;
     const change = checkChange(bytes);
-    const r = this.receiveChanges([{ ...writer, bytes }]);
-    if (r.admitted.includes(change.hash)) return checkChange(bytes);
+    const r = this.receiveChanges([{ ...writer, bytes: change.bytes, change }]);
+    // Admission keeps its own copy of the bytes: `change` is the caller's.
+    if (r.admitted.includes(change.hash)) return change;
     const refused = r.refused.find((x) => x.hash === change.hash);
     if (refused !== undefined && !refused.held)
       throw new ServiceControlAdmissionError(
@@ -626,7 +646,7 @@ export function serviceControlCodecFor(unit: {
   readonly resourceId: ResourceId;
   readonly actor: PrincipalId;
 }) {
-  const actor = toHex(deriveServiceControlActorId(unit.resourceId, unit.actor));
+  const actor = serviceControlActorHex(unit.resourceId, unit.actor);
   const bound = (change: CheckedChange): CheckedChange => checkChangeActor(change, actor);
   return Object.freeze({
     dataProfile: SERVICE_CONTROL_PROFILE_ID,
