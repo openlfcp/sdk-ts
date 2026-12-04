@@ -231,7 +231,9 @@ export class ServiceControlReplica {
     // change of the Snapshot (refusing bytes it cannot admit), a slice at a time, keeping no decode.
     const byHash = new Map<string, ServiceControlUnit>();
     for (const unit of verifiedUnits) {
-      const hash = refusedChangeHash(unit.bytes);
+      // A decode's hash is the unit's name; checkedChange verifies it before admission.
+      const hash =
+        unit.change?.bytes === unit.bytes ? unit.change.hash : refusedChangeHash(unit.bytes);
       if (hash !== undefined) byHash.set(hash, unit);
     }
     let initial = 0;
