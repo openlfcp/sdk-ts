@@ -6,7 +6,7 @@
 // and prints one JSON line of its figures.
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,6 +29,7 @@ function write(file, snapshot, units, tail, options) {
     JSON.stringify({
       classes,
       tail,
+      total: units.length,
       resource: b64(options.resource),
       root: b64(options.root),
       genesisSigner: b64(options.genesisSigner),
@@ -51,20 +52,23 @@ function write(file, snapshot, units, tail, options) {
   writeFileSync(file, out);
 }
 
-function read(file) {
-  const b = readFileSync(file);
+const BATCH = 256;
+
+/**
+ * Opens the file as a client reads it: the header and the Snapshot at once, the units a batch at
+ * a time (`batches(from, to)`), each unit its own copy as a client holds each unit it decrypted.
+ */
+function open(file) {
+  // Read from the file as a client reads from storage, so the file is not held whole.
+  const fd = openSync(file, "r");
   let at = 0;
-  const u32 = () => {
-    const v = b.readUInt32LE(at);
-    at += 4;
-    return v;
-  };
-  // Each its own copy, as a client holds each unit it decrypted, not views of one buffer.
   const take = (n) => {
-    const v = new Uint8Array(b.subarray(at, at + n));
+    const v = new Uint8Array(n);
+    readSync(fd, v, 0, n, at);
     at += n;
     return v;
   };
+  const u32 = () => new DataView(take(4).buffer).getUint32(0, true);
   const head = JSON.parse(new TextDecoder().decode(take(u32())));
   const raw = (s) => new Uint8Array(Buffer.from(s, "base64url"));
   const options = {
@@ -73,20 +77,33 @@ function read(file) {
     genesisSigner: raw(head.genesisSigner),
   };
   const snapshot = take(u32());
-  const units = [];
-  while (at < b.length) {
+  const next = () => {
     const signer = take(32);
     const actorSeq = u32();
-    const signerClass = head.classes[b.readUInt8(at++)];
-    units.push({ signer, actorSeq, signerClass, bytes: take(u32()) });
-  }
-  return { options, snapshot, units, tail: head.tail };
+    const signerClass = head.classes[take(1)[0]];
+    return { signer, actorSeq, signerClass, bytes: take(u32()) };
+  };
+  return {
+    options,
+    snapshot,
+    tail: head.tail,
+    total: head.total,
+    close: () => closeSync(fd),
+    /** `count` units from the cursor, `BATCH` at a time. */
+    *batches(count) {
+      for (let done = 0; done < count; ) {
+        const n = Math.min(BATCH, count - done);
+        yield Array.from({ length: n }, next);
+        done += n;
+      }
+    },
+  };
 }
 
 async function child(file) {
   const { ServiceControlDataProfile } = await import("@openlfcp/shared-objects/service-control");
   const { checkChange } = await import("@openlfcp/shared-objects/admission");
-  const { options, snapshot, units, tail } = read(file);
+  const { options, snapshot, tail, total, batches, close } = open(file);
   const base = process.memoryUsage().rss;
   const timed = (f) => {
     const t = performance.now();
@@ -96,34 +113,43 @@ async function child(file) {
   // The client's profile: the Snapshot is loaded through snapshotBinding().load after admission
   // of its changes against the units that carry them (SERVICE-CONTROL-PROFILE-01 §2.5), then the
   // tail is admitted as received units.
-  const covered = units.slice(0, units.length - tail).map((u, i) => ({
-    unitId: Uint8Array.of(i & 255, (i >> 8) & 255, (i >> 16) & 255),
-    actor: u.signer,
-    seq: u.actorSeq,
-    signerClass: u.signerClass,
-    bytes: u.bytes,
-  }));
+  // Covered units reach the profile a batch at a time and are released after their
+  // writer-class check (svc-7): the cold client never holds the history the Snapshot covers.
+  let n = 0;
   const profile = new ServiceControlDataProfile({
     ...options,
     signerClassOf: (u) => u.signerClass,
-    coveredUnits: () => covered,
+    coveredUnitBatches: function* () {
+      for (const batch of batches(total - tail))
+        yield batch.map((u) => ({
+          unitId: Uint8Array.of(n & 255, (n++ >> 8) & 255, 0),
+          actor: u.signer,
+          seq: u.actorSeq,
+          signerClass: u.signerClass,
+          bytes: u.bytes,
+        }));
+    },
   });
   const binding = profile.snapshotBinding();
   const [, fromSnapshot] = timed(() => binding.load(binding.codec.decode(snapshot)));
   const cold = profile.replica;
   const [received, tailMs] = timed(() =>
     profile.applyBatch(
-      units.slice(units.length - tail).map((u, i) => ({
-        unit: {
-          unitId: Uint8Array.of(i & 255, (i >> 8) & 255, 255),
-          actor: u.signer,
-          seq: u.actorSeq,
-          signerClass: u.signerClass,
-        },
-        value: checkChange(u.bytes),
-      })),
+      batches(tail)
+        .flatMap((x) => x)
+        .map((u, i) => ({
+          unit: {
+            unitId: Uint8Array.of(i & 255, (i >> 8) & 255, 255),
+            actor: u.signer,
+            seq: u.actorSeq,
+            signerClass: u.signerClass,
+          },
+          value: checkChange(u.bytes),
+        }))
+        .toArray(),
     ),
   );
+  close();
   if (received.rejected.length > 0) throw new Error("the tail was refused");
   const [state, validate] = timed(() => cold.validate());
   const [, creatorsOf] = timed(() => {
@@ -135,7 +161,7 @@ async function child(file) {
     coldConnectMs: fromSnapshot + tailMs + validate + creatorsOf + requestHistory,
     cold: { fromSnapshot, tail: tailMs, validate, creatorsOf, requestHistory },
     tailUnits: tail,
-    // The process with the Snapshot and the units in hand, before the replica is built.
+    // The process with the Snapshot in hand, before the replica is built.
     baseRssMiB: Math.round(base / MIB),
     // maxRSS is in KiB.
     peakRssMiB: Math.round((process.resourceUsage().maxRSS * 1024) / MIB),
