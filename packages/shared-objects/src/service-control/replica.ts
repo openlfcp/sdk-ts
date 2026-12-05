@@ -126,6 +126,8 @@ const refusal = (
  * peak memory does not grow with the length of C's history.
  */
 const SNAPSHOT_SLICE = 64;
+/** Units a Snapshot load may hold waiting for a dependency beyond one batch (causal delivery). */
+const SNAPSHOT_WAITING_MAX = 1024;
 /**
  * The shadow's undo log while a Snapshot's history is admitted: each entry keeps a change's
  * decode, and the default window (256) of them was promoted to V8's old generation and cost
@@ -287,6 +289,14 @@ export class ServiceControlReplica {
         const result = replica.receiveChanges(carried.slice(i, i + SNAPSHOT_SLICE));
         if (result.refused[0] !== undefined) return fail(result.refused[0]);
         waiting = result.waiting.length;
+      }
+      // Covered units come in causal order: only a bounded few may wait across batches.
+      if (waiting > SNAPSHOT_WAITING_MAX + batch.length) {
+        A.free(replica.#doc);
+        throw new LfcpError(
+          "MISSING_DEPENDENCY",
+          "snapshot covered units must be supplied in causal order",
+        );
       }
     }
     if (seen.size !== expected.size) {

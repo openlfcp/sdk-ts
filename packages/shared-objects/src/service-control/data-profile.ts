@@ -442,13 +442,17 @@ export class ServiceControlDataProfile {
     const { coveredUnitBatches, coveredUnits } = this.#options;
     // Each unit the Snapshot carries, kept as its id and change hash only: the bytes are released
     // with their batch (the replica holds its own admitted copy).
+    // One unit per change (§2.5): the first to carry a hash is its carrier, as in the loader.
     const carried: { unitId: DataUnitId; hash: string }[] = [];
+    const named = new Set<string>();
     const record = (
       batch: readonly (ServiceControlProfileUnit & { readonly bytes: Uint8Array })[],
     ) => {
       for (const unit of batch) {
         const hash = refusedChangeHash(unit.bytes);
-        if (hash !== undefined) carried.push({ unitId: unit.unitId, hash });
+        if (hash === undefined || named.has(hash)) continue;
+        named.add(hash);
+        carried.push({ unitId: unit.unitId, hash });
       }
     };
     const batches = function* (

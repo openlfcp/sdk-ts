@@ -234,6 +234,19 @@ describe("ServiceControlDataProfile.snapshotBinding().load: a Snapshot with admi
     );
   });
 
+  it("counts only the first unit to carry a change as merged", () => {
+    const { save, held } = offered();
+    const twin = { ...(held[1] as (typeof held)[number]), unitId: unitId() };
+    const profile = new ServiceControlDataProfile({
+      ...options,
+      signerClassOf,
+      coveredUnitBatches: () => [[...held, twin]],
+    });
+    profile.snapshotBinding().load?.(save);
+    expect(profile.has((held[1] as (typeof held)[number]).unitId)).toBe(true);
+    expect(profile.has(twin.unitId)).toBe(false);
+  });
+
   it("admits against the class at control_ref: a failed admission leaves the state, replay follows", () => {
     const { units, save, held } = offered();
     // The host's table gives the service write no class: its change is refused as a unit would be.
