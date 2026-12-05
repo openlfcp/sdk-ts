@@ -73,7 +73,12 @@ import {
   type RecoveryStep,
   startRecovery,
 } from "./access-recovery.js";
-import type { ApplyOutcome, DataUnitApplier, EpochReconciliation } from "./apply.js";
+import type {
+  ApplyOutcome,
+  DataUnitApplier,
+  EpochReconciliation,
+  ProfileExcludeResult,
+} from "./apply.js";
 import {
   ACCEPTANCE_DURABILITY,
   type BatchStatus,
@@ -2408,6 +2413,58 @@ export class SyncClient {
         resource,
       );
     }
+  }
+
+  /**
+   * Drops this client's own Data Units that the server refused for good (a
+   * terminal NACK: their outbound items are blocked "rejected"), and rolls
+   * the optimistic replica back to the state without them. Units that built
+   * on a dropped unit wait again (`pending`). A change authored afterwards
+   * no longer lists a dropped change in its dependencies, so a peer or
+   * server that never received the refused change applies it. The dropped
+   * units stay stored, un-accepted, as evidence; their outbound items are
+   * removed. The application then re-authors the user's intent as a new
+   * batch (a refused import as a creation, an update or completion on the
+   * server's state). A local replica and outbox operation: nothing is sent,
+   * and the wire protocol is unchanged. Throws when a unit has no blocked
+   * "rejected" outbound item, and then changes nothing.
+   */
+  async dropRejected(
+    resource: ResourceId,
+    unitIds: readonly DataUnitId[],
+  ): Promise<ProfileExcludeResult> {
+    const ctx = this.#resources.get(toHex(resource));
+    if (ctx === undefined)
+      throw new LfcpError("UNSUPPORTED_VALUE", "the Resource is not open here");
+    let result: ProfileExcludeResult | undefined;
+    await new Promise<void>((resolve, reject) =>
+      this.#serial(async () => {
+        try {
+          const view = ctx.view ?? (await loadControlChain(this.#o.storage, resource));
+          if (view?.kind !== "linear")
+            throw new LfcpError("UNSUPPORTED_VALUE", "the Control Chain is not synchronized");
+          for (const unitId of unitIds) {
+            const item = await this.#o.storage.outbound.get(unitId as unknown as Hash32);
+            if (
+              item?.kind !== "data-unit" ||
+              !bytesEqual(item.resourceId, resource) ||
+              item.blocked?.reason !== "rejected"
+            )
+              throw new LfcpError(
+                "UNSUPPORTED_VALUE",
+                `Data Unit ${toHex(unitId)} is not a refused outbound unit of this Resource`,
+              );
+          }
+          result = await ctx.binding.applier.dropLocal(view, unitIds);
+          for (const unitId of unitIds) await this.#o.outbound.discard(unitId as unknown as Hash32);
+          ctx.binding.checkpointer?.noteChange();
+          resolve();
+        } catch (e) {
+          reject(e);
+        }
+      }),
+    );
+    return result as ProfileExcludeResult;
   }
 
   async publishSnapshot(resource: ResourceId): Promise<Hash32> {
