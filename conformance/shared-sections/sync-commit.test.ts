@@ -725,4 +725,39 @@ describe("dropRejected edge cases", () => {
     const row = await d.storage.dataUnits.get(resent.unitIds[0] as never);
     expect(toHex(row?.prevDataUnitId as Uint8Array)).toBe(toHex(basis.unitIds[0] as Uint8Array));
   });
+  it("a retried drop after the first write failed still frees the queued dependent", async () => {
+    const d = await device();
+    const basis = await d.sync.commit(d.R, [create], { operationId: "basis" });
+    const refused = await d.sync.commit(d.R, tasks(1), { operationId: "import" });
+    const dependent = await d.sync.commit(d.R, tasks(1, 2000), { operationId: "dependent" });
+    await block(d.storage, refused.unitIds[0] as Uint8Array);
+    const store = d.storage.commit.bind(d.storage);
+    let fail = true;
+    d.storage.commit = async (writes) => {
+      if (fail && writes.some((write) => write.op === "set-data-unit-status")) {
+        fail = false;
+        throw new Error("temporary storage failure recording the exclusions");
+      }
+      return store(writes);
+    };
+    await expect(d.sync.dropRejected(d.R, refused.unitIds)).rejects.toThrow(
+      "temporary storage failure",
+    );
+    await d.sync.dropRejected(d.R, refused.unitIds);
+    expect((await d.storage.dataUnits.get(dependent.unitIds[0] as never))?.accepted).toBe(false);
+    const resent = await d.sync.commit(d.R, tasks(1), { operationId: "resend" });
+    const row = await d.storage.dataUnits.get(resent.unitIds[0] as never);
+    expect(toHex(row?.prevDataUnitId as Uint8Array)).toBe(toHex(basis.unitIds[0] as Uint8Array));
+  });
+
+  it("re-authors the initial import although an unsent local edit built on it", async () => {
+    const d = await device();
+    const refused = await d.sync.commit(d.R, [create, ...tasks(1)], { operationId: "import" });
+    await d.sync.commit(d.R, tasks(1, 2000), { operationId: "edit" });
+    await block(d.storage, refused.unitIds[0] as Uint8Array);
+    await d.sync.dropRejected(d.R, refused.unitIds);
+    await expect(
+      d.sync.commit(d.R, [create, ...tasks(1)], { operationId: "resend" }),
+    ).resolves.toMatchObject({ operationId: "resend" });
+  });
 });
