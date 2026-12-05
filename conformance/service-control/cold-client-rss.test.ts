@@ -29,9 +29,9 @@ describe("A§3.5 cold client peak RSS", () => {
     const tail = year.units.length - at;
     const figures = measureColdClient(replica.snapshot(), year.units, tail, year.options);
     console.info(
-      `svc-7 cold client RSS: ${JSON.stringify({ days, flags: V8_CAPS, units: year.units.length, coveredUnits: at, tail, peakRssBytes: figures.peakRssMiB * 2 ** 20, figures })}`,
+      `svc-7 cold client RSS: ${JSON.stringify({ days, flags: V8_CAPS, units: year.units.length, coveredUnits: at, tail, figures })}`,
     );
-    // peakRssMiB is rounded to MiB; the limit is a whole number of MiB.
-    expect(figures.peakRssMiB * 2 ** 20).toBeLessThanOrEqual(RSS_LIMIT_BYTES);
+    // maxRSS is in KiB, converted to bytes without rounding.
+    expect(figures.peakRssBytes).toBeLessThanOrEqual(RSS_LIMIT_BYTES);
   }, 3_600_000);
 });

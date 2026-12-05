@@ -164,6 +164,7 @@ async function child(file) {
     // The process with the Snapshot in hand, before the replica is built.
     baseRssMiB: Math.round(base / MIB),
     // maxRSS is in KiB.
+    peakRssBytes: process.resourceUsage().maxRSS * 1024,
     peakRssMiB: Math.round((process.resourceUsage().maxRSS * 1024) / MIB),
     heapMiB: Math.round(process.memoryUsage().heapUsed / MIB),
   };
