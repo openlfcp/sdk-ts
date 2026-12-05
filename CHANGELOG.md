@@ -15,6 +15,21 @@ counted only the first carrier). The causal-order requirement of
 documented. The cold-client bench now also asserts the 10 s load budget next
 to the 350 MiB peak-RSS budget. No export is removed or renamed.
 
+## 0.6.4 — 2026-12-05
+
+A patch release for resending a change the server refused for good:
+`SyncClient.dropRejected(resource, unitIds)` drops this client's own Data
+Units whose outbound items a terminal NACK blocked as "rejected", removes
+those items, and rolls the optimistic replica back to the state without them
+through the profile handler's `exclude`. Units that built on a dropped unit
+wait again (`pending` of the result). A change the application authors
+afterwards no longer lists the refused change's hash in its dependencies, so a
+peer or server that never received the refused change applies it instead of
+leaving it pending. The dropped units stay stored, un-accepted and marked
+`local-failure`, as evidence. It is a local replica and outbox operation: no
+wire-protocol change, and `DataUnitApplier.dropLocal` is its building block.
+No export is removed or renamed.
+
 ## 0.6.2 — 2026-12-05
 
 A patch release for the cold client's memory on a long history of C

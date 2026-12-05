@@ -7,6 +7,7 @@ import {
   type DataUnitId,
   dataUnitId,
   fromHex,
+  LfcpError,
   type PrincipalId,
   type ResourceId,
   toHex,
@@ -1330,6 +1331,45 @@ export class DataUnitApplier {
       }
     }
     return released;
+  }
+
+  /**
+   * Takes this client's own units out of the profile state again after the
+   * server refused them for good (a terminal NACK): the state equals the
+   * state built from the remaining units, so a change authored afterwards
+   * does not depend on a refused one. The units stay stored, un-accepted and
+   * marked "local-failure", as evidence; units that built on them wait again
+   * (profile-pending). The caller dequeues the outbound items.
+   */
+  async dropLocal(
+    view: ControlView,
+    unitIds: readonly DataUnitId[],
+  ): Promise<ProfileExcludeResult> {
+    const handler = this.#handlers.get(view.state.dataProfile);
+    if (handler === undefined)
+      throw new LfcpError("PROFILE_UNSUPPORTED", "the Resource's Data Profile has no handler");
+    const result = handler.exclude(unitIds);
+    await this.#write([
+      ...unitIds.flatMap((unitId): StorageWrite[] => [
+        {
+          op: "set-data-unit-status",
+          unitId,
+          status: "local-failure",
+          detail: "refused by the server; dropped",
+        },
+        { op: "set-accepted", unitId, accepted: false },
+      ]),
+      ...result.pending.map(
+        (unitId): StorageWrite => ({
+          op: "set-data-unit-status",
+          unitId,
+          status: "profile-pending",
+          detail: "builds on a dropped unit",
+        }),
+      ),
+      ...this.#freedWrites(result),
+    ]);
+    return result;
   }
 
   async reconcileEpochs(view: ControlView): Promise<EpochReconciliation> {
