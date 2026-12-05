@@ -79,7 +79,7 @@ import type {
   EpochReconciliation,
   ProfileExcludeResult,
 } from "./apply.js";
-import { DROPPED_UNIT_DETAIL } from "./apply.js";
+import { DROPPED_DEPENDENT_DETAIL, DROPPED_UNIT_DETAIL } from "./apply.js";
 import {
   ACCEPTANCE_DURABILITY,
   type BatchStatus,
@@ -2311,10 +2311,13 @@ export class SyncClient {
     );
     if (index < 0) return;
     const R = ctx.binding.resourceId;
-    // A unit dropRejected took out is a confirmed local drop, not content.
+    // A unit dropRejected took out, and an own unit that waits on it, is a
+    // confirmed local drop, not content.
     const stored = (
       await Promise.all(STORED_STATUSES.map((st) => this.#o.storage.dataUnits.withStatus(R, st)))
-    ).some((units) => units.some((u) => u.detail !== DROPPED_UNIT_DETAIL));
+    ).some((units) =>
+      units.some((u) => u.detail !== DROPPED_UNIT_DETAIL && u.detail !== DROPPED_DEPENDENT_DETAIL),
+    );
     if (stored)
       throw new CommitRefusedError(
         "SECTION_EXISTS",

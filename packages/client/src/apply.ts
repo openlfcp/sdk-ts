@@ -372,6 +372,8 @@ const profileUnit = (view: ControlView, r: Accepted): ProfileUnit => ({
 
 /** The detail of a unit dropLocal marked "local-failure": a confirmed local drop, not content. */
 export const DROPPED_UNIT_DETAIL = "refused by the server; dropped";
+/** The detail of an own unit that waits again because it built on a dropped unit. */
+export const DROPPED_DEPENDENT_DETAIL = "builds on a dropped unit";
 
 export class DataUnitApplier {
   readonly #options: DataUnitApplierOptions;
@@ -1344,6 +1346,11 @@ export class DataUnitApplier {
    * marked "local-failure", as evidence; units that built on them wait again
    * (profile-pending). The caller dequeues the outbound items.
    */
+  #undurableDrop: { pending: readonly DataUnitId[]; released: readonly DataUnitId[] } = {
+    pending: [],
+    released: [],
+  };
+
   async dropLocal(
     view: ControlView,
     unitIds: readonly DataUnitId[],
@@ -1351,7 +1358,15 @@ export class DataUnitApplier {
     const handler = this.#handlers.get(view.state.dataProfile);
     if (handler === undefined)
       throw new LfcpError("PROFILE_UNSUPPORTED", "the Resource's Data Profile has no handler");
-    const result = handler.exclude(unitIds);
+    const fresh = handler.exclude(unitIds);
+    // A failed write below leaves the profile already excluded, so a retry
+    // finds nothing to exclude: it carries over what the failed call found.
+    const result: ProfileExcludeResult = {
+      ...fresh,
+      pending: [...new Set([...fresh.pending, ...this.#undurableDrop.pending])],
+      released: [...new Set([...(fresh.released ?? []), ...this.#undurableDrop.released])],
+    };
+    this.#undurableDrop = { pending: result.pending, released: result.released ?? [] };
     await this.#write([
       ...unitIds.flatMap((unitId): StorageWrite[] => [
         {
@@ -1367,11 +1382,12 @@ export class DataUnitApplier {
           op: "set-data-unit-status",
           unitId,
           status: "profile-pending",
-          detail: "builds on a dropped unit",
+          detail: DROPPED_DEPENDENT_DETAIL,
         }),
       ),
       ...this.#freedWrites(result),
     ]);
+    this.#undurableDrop = { pending: [], released: [] };
     return result;
   }
 
