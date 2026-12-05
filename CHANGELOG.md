@@ -4,6 +4,24 @@ All eight `@openlfcp/*` packages are released together, at one version.
 Until 1.0, a minor version may change APIs; a patch version does not
 remove or rename any.
 
+## 0.6.3 — 2026-12-05
+
+A patch release for resending a change the server refused for good:
+`SyncClient.dropRejected(resource, unitIds)` drops this client's own Data
+Units whose outbound items a terminal NACK blocked as "rejected" or "too-large", removes
+those items, and rolls the optimistic replica back to the state without them
+through the profile handler's `exclude`. Units that built on a dropped unit
+wait again (`pending` of the result). A change the application authors
+afterwards no longer lists the refused change's hash in its dependencies, so a
+peer or server that never received the refused change applies it instead of
+leaving it pending. The dropped units stay stored, un-accepted and marked
+`local-failure`, as evidence. It is a local replica and outbox operation: no
+wire-protocol change, and `DataUnitApplier.dropLocal` is its building block.
+The rollback is persisted (through the checkpointer, or the commit binding's
+new optional `checkpointWrite`), so a restart does not bring a dropped change
+back, and queued units that built on a dropped one stop being a predecessor of
+later units. No export is removed or renamed.
+
 ## 0.6.2 — 2026-12-05
 
 A patch release for the cold client's memory on a long history of C

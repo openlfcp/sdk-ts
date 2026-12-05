@@ -73,7 +73,13 @@ import {
   type RecoveryStep,
   startRecovery,
 } from "./access-recovery.js";
-import type { ApplyOutcome, DataUnitApplier, EpochReconciliation } from "./apply.js";
+import type {
+  ApplyOutcome,
+  DataUnitApplier,
+  EpochReconciliation,
+  ProfileExcludeResult,
+} from "./apply.js";
+import { DROPPED_DEPENDENT_DETAIL, DROPPED_UNIT_DETAIL } from "./apply.js";
 import {
   ACCEPTANCE_DURABILITY,
   type BatchStatus,
@@ -274,6 +280,8 @@ export interface CommitBinding<T> {
   stage(intents: readonly unknown[]): StagedOperation<T> | null;
   /** The section's state (SDK-SECTIONS-INTEGRATION-01 §4.3); undefined before there is a section. */
   section?(): SectionState | undefined;
+  /** The checkpoint of the current state, persisted after a rollback (dropRejected). */
+  checkpointWrite?(): StorageWrite;
 }
 
 /** A Resource to synchronize: its Data Profile applier (and optional checkpoints and Snapshots). */
@@ -2303,9 +2311,13 @@ export class SyncClient {
     );
     if (index < 0) return;
     const R = ctx.binding.resourceId;
+    // A unit dropRejected took out, and an own unit that waits on it, is a
+    // confirmed local drop, not content.
     const stored = (
       await Promise.all(STORED_STATUSES.map((st) => this.#o.storage.dataUnits.withStatus(R, st)))
-    ).some((units) => units.length > 0);
+    ).some((units) =>
+      units.some((u) => u.detail !== DROPPED_UNIT_DETAIL && u.detail !== DROPPED_DEPENDENT_DETAIL),
+    );
     if (stored)
       throw new CommitRefusedError(
         "SECTION_EXISTS",
@@ -2408,6 +2420,83 @@ export class SyncClient {
         resource,
       );
     }
+  }
+
+  /**
+   * Drops this client's own Data Units that the server refused for good (a
+   * terminal NACK: their outbound items are blocked "rejected"), and rolls
+   * the optimistic replica back to the state without them. Units that built
+   * on a dropped unit wait again (`pending`). A change authored afterwards
+   * no longer lists a dropped change in its dependencies, so a peer or
+   * server that never received the refused change applies it. The dropped
+   * units stay stored, un-accepted, as evidence; their outbound items are
+   * removed. The application then re-authors the user's intent as a new
+   * batch (a refused import as a creation, an update or completion on the
+   * server's state). A local replica and outbox operation: nothing is sent,
+   * and the wire protocol is unchanged. Throws when a unit has no blocked
+   * "rejected" or "too-large" outbound item, and then changes nothing.
+   */
+  async dropRejected(
+    resource: ResourceId,
+    unitIds: readonly DataUnitId[],
+  ): Promise<ProfileExcludeResult> {
+    const ctx = this.#resources.get(toHex(resource));
+    if (ctx === undefined)
+      throw new LfcpError("UNSUPPORTED_VALUE", "the Resource is not open here");
+    let result: ProfileExcludeResult | undefined;
+    await new Promise<void>((resolve, reject) =>
+      this.#serial(async () => {
+        try {
+          const view = ctx.view ?? (await loadControlChain(this.#o.storage, resource));
+          if (view?.kind !== "linear")
+            throw new LfcpError("UNSUPPORTED_VALUE", "the Control Chain is not synchronized");
+          for (const unitId of unitIds) {
+            const item = await this.#o.storage.outbound.get(unitId as unknown as Hash32);
+            if (
+              item?.kind !== "data-unit" ||
+              !bytesEqual(item.resourceId, resource) ||
+              (item.blocked?.reason !== "rejected" && item.blocked?.reason !== "too-large")
+            )
+              throw new LfcpError(
+                "UNSUPPORTED_VALUE",
+                `Data Unit ${toHex(unitId)} is not a refused outbound unit of this Resource`,
+              );
+          }
+          result = await ctx.binding.applier.dropLocal(view, unitIds);
+          // An own unit that built on a dropped one is still queued but no longer a
+          // usable predecessor: a fresh unit links to the last one the server has.
+          const queued: DataUnitId[] = [];
+          // A retry after a failed first call finds the profile already excluded
+          // (empty pending): the stored profile-pending units are the dependents.
+          const dependents = new Map<string, DataUnitId>();
+          for (const id of result.pending) dependents.set(toHex(id), id);
+          for (const u of await this.#o.storage.dataUnits.withStatus(resource, "profile-pending"))
+            if (bytesEqual(u.actor, this.#o.signer.descriptor.principalId))
+              dependents.set(toHex(u.unitId), u.unitId);
+          for (const id of dependents.values())
+            if ((await this.#o.storage.outbound.get(id as unknown as Hash32)) !== undefined)
+              queued.push(id);
+          if (queued.length > 0)
+            await this.#o.storage.commit(
+              queued.map((unitId) => ({ op: "set-accepted" as const, unitId, accepted: false })),
+            );
+          // The rollback survives a restart: persist the profile state before the
+          // refused items leave the queue.
+          if (ctx.binding.checkpointer !== undefined) {
+            ctx.binding.checkpointer.noteChange();
+            await ctx.binding.checkpointer.flush(Date.now());
+          } else if (ctx.binding.commit?.checkpointWrite !== undefined) {
+            const stored = await this.#o.storage.commit([ctx.binding.commit.checkpointWrite()]);
+            if (!stored.ok) throw new Error(`the checkpoint was not stored: ${stored.reason}`);
+          }
+          for (const unitId of unitIds) await this.#o.outbound.discard(unitId as unknown as Hash32);
+          resolve();
+        } catch (e) {
+          reject(e);
+        }
+      }),
+    );
+    return result as ProfileExcludeResult;
   }
 
   async publishSnapshot(resource: ResourceId): Promise<Hash32> {
