@@ -8,7 +8,7 @@ remove or rename any.
 
 A patch release for resending a change the server refused for good:
 `SyncClient.dropRejected(resource, unitIds)` drops this client's own Data
-Units whose outbound items a terminal NACK blocked as "rejected", removes
+Units whose outbound items a terminal NACK blocked as "rejected" or "too-large", removes
 those items, and rolls the optimistic replica back to the state without them
 through the profile handler's `exclude`. Units that built on a dropped unit
 wait again (`pending` of the result). A change the application authors
@@ -17,7 +17,10 @@ peer or server that never received the refused change applies it instead of
 leaving it pending. The dropped units stay stored, un-accepted and marked
 `local-failure`, as evidence. It is a local replica and outbox operation: no
 wire-protocol change, and `DataUnitApplier.dropLocal` is its building block.
-No export is removed or renamed.
+The rollback is persisted (through the checkpointer, or the commit binding's
+new optional `checkpointWrite`), so a restart does not bring a dropped change
+back, and queued units that built on a dropped one stop being a predecessor of
+later units. No export is removed or renamed.
 
 ## 0.6.2 — 2026-12-05
 
