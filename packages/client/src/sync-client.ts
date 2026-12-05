@@ -279,6 +279,8 @@ export interface CommitBinding<T> {
   stage(intents: readonly unknown[]): StagedOperation<T> | null;
   /** The section's state (SDK-SECTIONS-INTEGRATION-01 §4.3); undefined before there is a section. */
   section?(): SectionState | undefined;
+  /** The checkpoint of the current state, persisted after a rollback (dropRejected). */
+  checkpointWrite?(): StorageWrite;
 }
 
 /** A Resource to synchronize: its Data Profile applier (and optional checkpoints and Snapshots). */
@@ -2427,7 +2429,7 @@ export class SyncClient {
    * batch (a refused import as a creation, an update or completion on the
    * server's state). A local replica and outbox operation: nothing is sent,
    * and the wire protocol is unchanged. Throws when a unit has no blocked
-   * "rejected" outbound item, and then changes nothing.
+   * "rejected" or "too-large" outbound item, and then changes nothing.
    */
   async dropRejected(
     resource: ResourceId,
@@ -2448,7 +2450,7 @@ export class SyncClient {
             if (
               item?.kind !== "data-unit" ||
               !bytesEqual(item.resourceId, resource) ||
-              item.blocked?.reason !== "rejected"
+              (item.blocked?.reason !== "rejected" && item.blocked?.reason !== "too-large")
             )
               throw new LfcpError(
                 "UNSUPPORTED_VALUE",
@@ -2456,8 +2458,26 @@ export class SyncClient {
               );
           }
           result = await ctx.binding.applier.dropLocal(view, unitIds);
+          // An own unit that built on a dropped one is still queued but no longer a
+          // usable predecessor: a fresh unit links to the last one the server has.
+          const queued: DataUnitId[] = [];
+          for (const id of result.pending)
+            if ((await this.#o.storage.outbound.get(id as unknown as Hash32)) !== undefined)
+              queued.push(id);
+          if (queued.length > 0)
+            await this.#o.storage.commit(
+              queued.map((unitId) => ({ op: "set-accepted" as const, unitId, accepted: false })),
+            );
+          // The rollback survives a restart: persist the profile state before the
+          // refused items leave the queue.
+          if (ctx.binding.checkpointer !== undefined) {
+            ctx.binding.checkpointer.noteChange();
+            await ctx.binding.checkpointer.flush(Date.now());
+          } else if (ctx.binding.commit?.checkpointWrite !== undefined) {
+            const stored = await this.#o.storage.commit([ctx.binding.commit.checkpointWrite()]);
+            if (!stored.ok) throw new Error(`the checkpoint was not stored: ${stored.reason}`);
+          }
           for (const unitId of unitIds) await this.#o.outbound.discard(unitId as unknown as Hash32);
-          ctx.binding.checkpointer?.noteChange();
           resolve();
         } catch (e) {
           reject(e);
