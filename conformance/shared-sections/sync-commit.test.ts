@@ -32,7 +32,7 @@ import {
   importResourceDEK,
   importSigningKey,
 } from "@openlfcp/crypto";
-import { assign, createTask } from "@openlfcp/shared-objects";
+import { assign, checkChange, createTask } from "@openlfcp/shared-objects";
 import {
   SECTIONS_PROFILE_ID,
   type SectionIntent,
@@ -600,5 +600,74 @@ describe("no new section over an incomplete load (§13, LFCP-02-028)", () => {
     ).rejects.toMatchObject({ code: "SECTION_EXISTS" });
     const o = await device();
     expect((await o.sync.commit(o.R, [create], { operationId: "op-1" })).unitIds).toHaveLength(1);
+  });
+});
+
+describe("dropping a refused import (svc-17)", () => {
+  const T = id(1000);
+  const peer = party(60).signer.descriptor.principalId;
+
+  /** Marks the unit's outbound item as a terminal NACK leaves it. */
+  const refuse = async (d: Awaited<ReturnType<typeof device>>, unitId: Uint8Array) => {
+    const r = await d.storage.commit([
+      {
+        op: "update-outbound",
+        itemId: unitId as never,
+        blocked: { reason: "rejected", detail: "AUTHORIZATION_FAILED" },
+      },
+    ]);
+    expect(r.ok).toBe(true);
+  };
+
+  it("lets a replica that never saw the refused import apply the fresh creation", async () => {
+    const d = await device();
+    const first = await d.sync.commit(d.R, [create], { operationId: "op-1" });
+    const refused = await d.sync.commit(d.R, tasks(1), { operationId: "import" });
+    const second = await d.sync.commit(d.R, tasks(1, 2000), { operationId: "later" });
+    const [section, refusedChange] = d.profile.replica.changes();
+    const refusedHash = checkChange(refusedChange as Uint8Array).hash;
+
+    // The peer got the section only, as a server that refused the import would.
+    const remote = new SharedSectionsDataProfile(
+      SectionReplica.empty({ resource: d.R, principal: peer }),
+    );
+    remote.apply({ unitId: first.unitIds[0] as never }, checkChange(section as Uint8Array));
+
+    await refuse(d, refused.unitIds[0] as never);
+    const result = await d.sync.dropRejected(d.R, [...refused.unitIds]);
+    expect(result.pending.map(toHex)).toEqual(second.unitIds.map(toHex));
+    expect(d.profile.replica.task(T)).toBeUndefined();
+    // The queued unit that built on the dropped one is no longer a predecessor.
+    expect((await d.storage.dataUnits.get(second.unitIds[0] as never))?.accepted).toBe(false);
+
+    // The rollback survives a restart.
+    const after = await d.restart();
+    expect(after.profile.replica.task(T)).toBeUndefined();
+
+    // The user's intent is authored again, on the rolled-back state.
+    const resend = await d.sync.commit(d.R, tasks(1), { operationId: "resend" });
+    const fresh = d.profile.replica.changes().at(-1) as Uint8Array;
+    expect(checkChange(fresh).deps).not.toContain(refusedHash);
+    const row = await d.storage.dataUnits.get(resend.unitIds[0] as never);
+    expect(row?.prevDataUnitId && toHex(row.prevDataUnitId)).toBe(toHex(first.unitIds[0] as never));
+    const applied = remote.apply({ unitId: resend.unitIds[0] as never }, checkChange(fresh));
+    expect(applied.pending).toBeUndefined();
+    expect(remote.replica.task(T)).toBeDefined();
+  });
+
+  it("drops a unit refused as too large", async () => {
+    const d = await device();
+    await d.sync.commit(d.R, [create], { operationId: "op-1" });
+    const big = await d.sync.commit(d.R, tasks(1), { operationId: "import" });
+    await d.storage.commit([
+      {
+        op: "update-outbound",
+        itemId: big.unitIds[0] as never,
+        blocked: { reason: "too-large", detail: "too big" },
+      },
+    ]);
+    await d.sync.dropRejected(d.R, [...big.unitIds]);
+    expect(d.profile.replica.task(T)).toBeUndefined();
+    expect(await d.storage.outbound.get(big.unitIds[0] as never)).toBeUndefined();
   });
 });
