@@ -671,3 +671,58 @@ describe("dropping a refused import (svc-17)", () => {
     expect(await d.storage.outbound.get(big.unitIds[0] as never)).toBeUndefined();
   });
 });
+
+describe("dropRejected edge cases", () => {
+  const block = async (storage: InMemoryLfcpStorage, unitId: Uint8Array) => {
+    await storage.commit([
+      {
+        op: "update-outbound",
+        itemId: unitId as never,
+        blocked: { reason: "rejected", detail: "AUTHORIZATION_FAILED" },
+      },
+    ]);
+  };
+
+  it("can re-author an initial section and import after dropping its rejected unit", async () => {
+    const d = await device();
+    const refused = await d.sync.commit(d.R, [create, ...tasks(1)], { operationId: "import" });
+    expect(refused.unitIds).toHaveLength(1);
+    await block(d.storage, refused.unitIds[0] as Uint8Array);
+    await d.sync.dropRejected(d.R, refused.unitIds);
+    expect(d.profile.replica.sectionState()).toBeUndefined();
+    await expect(
+      d.sync.commit(d.R, [create, ...tasks(1)], { operationId: "resend" }),
+    ).resolves.toMatchObject({ operationId: "resend" });
+  });
+
+  it("a retried drop still excludes the queued dependent as a predecessor", async () => {
+    const d = await device();
+    const basis = await d.sync.commit(d.R, [create], { operationId: "basis" });
+    const refused = await d.sync.commit(d.R, tasks(1), { operationId: "import" });
+    const dependent = await d.sync.commit(d.R, tasks(1, 2000), { operationId: "dependent" });
+    const child = dependent.unitIds[0] as Uint8Array;
+    await block(d.storage, refused.unitIds[0] as Uint8Array);
+    const store = d.storage.commit.bind(d.storage);
+    let fail = true;
+    d.storage.commit = async (writes) => {
+      if (
+        fail &&
+        writes.some(
+          (write) =>
+            write.op === "set-accepted" && !write.accepted && toHex(write.unitId) === toHex(child),
+        )
+      ) {
+        fail = false;
+        throw new Error("temporary storage failure unaccepting the dependent");
+      }
+      return store(writes);
+    };
+    await expect(d.sync.dropRejected(d.R, refused.unitIds)).rejects.toThrow(
+      "temporary storage failure",
+    );
+    await d.sync.dropRejected(d.R, refused.unitIds);
+    const resent = await d.sync.commit(d.R, tasks(1), { operationId: "resend" });
+    const row = await d.storage.dataUnits.get(resent.unitIds[0] as never);
+    expect(toHex(row?.prevDataUnitId as Uint8Array)).toBe(toHex(basis.unitIds[0] as Uint8Array));
+  });
+});

@@ -79,6 +79,7 @@ import type {
   EpochReconciliation,
   ProfileExcludeResult,
 } from "./apply.js";
+import { DROPPED_UNIT_DETAIL } from "./apply.js";
 import {
   ACCEPTANCE_DURABILITY,
   type BatchStatus,
@@ -2310,9 +2311,10 @@ export class SyncClient {
     );
     if (index < 0) return;
     const R = ctx.binding.resourceId;
+    // A unit dropRejected took out is a confirmed local drop, not content.
     const stored = (
       await Promise.all(STORED_STATUSES.map((st) => this.#o.storage.dataUnits.withStatus(R, st)))
-    ).some((units) => units.length > 0);
+    ).some((units) => units.some((u) => u.detail !== DROPPED_UNIT_DETAIL));
     if (stored)
       throw new CommitRefusedError(
         "SECTION_EXISTS",
@@ -2461,7 +2463,14 @@ export class SyncClient {
           // An own unit that built on a dropped one is still queued but no longer a
           // usable predecessor: a fresh unit links to the last one the server has.
           const queued: DataUnitId[] = [];
-          for (const id of result.pending)
+          // A retry after a failed first call finds the profile already excluded
+          // (empty pending): the stored profile-pending units are the dependents.
+          const dependents = new Map<string, DataUnitId>();
+          for (const id of result.pending) dependents.set(toHex(id), id);
+          for (const u of await this.#o.storage.dataUnits.withStatus(resource, "profile-pending"))
+            if (bytesEqual(u.actor, this.#o.signer.descriptor.principalId))
+              dependents.set(toHex(u.unitId), u.unitId);
+          for (const id of dependents.values())
             if ((await this.#o.storage.outbound.get(id as unknown as Hash32)) !== undefined)
               queued.push(id);
           if (queued.length > 0)
