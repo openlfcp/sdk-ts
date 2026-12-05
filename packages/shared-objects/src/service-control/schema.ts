@@ -169,6 +169,24 @@ class ObjectDiagnostics implements DiagnosticSink {
   }
 }
 
+/**
+ * Resource and Principal references repeat across entries (a binding's ref names its own entries,
+ * the same Principals sign every change); the references found valid are kept, so a repeat costs
+ * a lookup, not a base64url decode. Bounded: emptied when full.
+ */
+const VALID_REFS = new Set<string>();
+const VALID_REFS_MAX = 4096;
+function validRef(s: string, kind: "r" | "p"): boolean {
+  const key = kind + s;
+  if (VALID_REFS.has(key)) return true;
+  const ok = kind === "r" ? isResourceRef(s) : isPrincipalRef(s);
+  if (ok) {
+    if (VALID_REFS.size >= VALID_REFS_MAX) VALID_REFS.clear();
+    VALID_REFS.add(key);
+  }
+  return ok;
+}
+
 function checkValue(
   reader: ScReader,
   type: FieldType,
@@ -197,8 +215,8 @@ function checkObject(reader: ScReader, type: FieldType, v: ScValue, found: Diagn
     if (!isStr(v)) return void found.add("INVALID_FIELD_TYPE");
     const s = v[1];
     if (type === "t" && !isUtcTimestamp(s)) found.add("INVALID_TIMESTAMP");
-    if (type === "r" && !isResourceRef(s)) found.add("INVALID_RESOURCE_REF");
-    if (type === "p" && !isPrincipalRef(s)) found.add("INVALID_PRINCIPAL_REF");
+    if (type === "r" && !validRef(s, "r")) found.add("INVALID_RESOURCE_REF");
+    if (type === "p" && !validRef(s, "p")) found.add("INVALID_PRINCIPAL_REF");
     if (type === "h" && !isHash32(s)) found.add("INVALID_FIELD_TYPE");
     if (type === "id" && !isUuid7(s)) found.add("INVALID_FIELD_TYPE");
     if (type === "op" && !isOp(s)) found.add("INVALID_ENUM_VALUE");
@@ -262,7 +280,7 @@ export function entryDiagnostics(
   if (container !== "meta" && reader.size(v) > limitOf(container)) found.add("LIMIT_EXCEEDED");
   if (key !== undefined) {
     if (UUID_KEYED.has(container) && !isUuid7(key)) found.add("INVALID_KEY");
-    if (container === "bindings" && !isResourceRef(key)) found.add("INVALID_RESOURCE_REF");
+    if (container === "bindings" && !validRef(key, "r")) found.add("INVALID_RESOURCE_REF");
   }
   if (!isMapValue(v)) return found;
   const field = (name: string) => {
