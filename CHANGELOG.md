@@ -4,6 +4,17 @@ All eight `@openlfcp/*` packages are released together, at one version.
 Until 1.0, a minor version may change APIs; a patch version does not
 remove or rename any.
 
+## 0.6.2 — 2026-12-05
+
+A patch release for the cold client's memory on a long history of C
+(service-control): `ServiceControlDataProfileOptions.coveredUnitBatches` hands
+the units that carry a received Snapshot in batches, and
+`ServiceControlReplica.fromSaveBatches` admits each change of the Snapshot
+against its carrying unit, byte for byte, and releases the batch after its
+writer-class check, so a cold client no longer holds every covered unit at
+once. `coveredUnits` and `fromSave` keep working as before. No export is
+removed or renamed.
+
 ## 0.6.1 — 2026-12-04
 
 A patch release for the bridge's cold admission of a Snapshot of C

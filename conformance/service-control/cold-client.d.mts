@@ -9,9 +9,10 @@ export interface ColdClientFigures {
     readonly creatorsOf: number;
     readonly requestHistory: number;
   };
-  /** The child with the Snapshot and the units in hand, before it builds the replica. */
+  /** The child with the Snapshot in hand, before it builds the replica. */
   readonly baseRssMiB: number;
   /** The child's peak resident set size over its whole run. */
+  readonly peakRssBytes: number;
   readonly peakRssMiB: number;
   readonly heapMiB: number;
   /** Heap after a full GC at the end, the replica still held: the live set. */
@@ -46,3 +47,6 @@ export function measureColdClient(
     readonly genesisSigner: Uint8Array;
   },
 ): ColdClientFigures;
+
+/** The V8 flags the cold client runs with (heap caps). */
+export const V8_CAPS: readonly string[];

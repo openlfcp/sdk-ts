@@ -66,6 +66,15 @@ export interface ServiceControlDataProfileOptions extends ServiceControlOptions 
   readonly coveredUnits?: (
     save: Uint8Array,
   ) => readonly (ServiceControlProfileUnit & { readonly bytes: Uint8Array })[];
+  /**
+   * §2.5, svc-7: `coveredUnits` in batches. The profile admits each batch against the
+   * Snapshot's changes and lets it go before the next is read, so a cold client holds one batch,
+   * not the history the Snapshot covers. Preferred over `coveredUnits` when both are given; every
+   * change is still admitted against the unit that carries it.
+   */
+  readonly coveredUnitBatches?: (
+    save: Uint8Array,
+  ) => Iterable<readonly (ServiceControlProfileUnit & { readonly bytes: Uint8Array })[]>;
   /** Snapshot expansion limits (SOP §13.1) for a loaded Snapshot; the floor by default. */
   readonly snapshotLimits?: SnapshotLimits;
 }
@@ -421,43 +430,67 @@ export class ServiceControlDataProfile {
    * client replays the units instead; the failure is local and excludes no unit.
    */
   snapshotBinding() {
-    const covered = this.#options.coveredUnits;
+    const covered = this.#options.coveredUnitBatches ?? this.#options.coveredUnits;
     return {
       codec: serviceControlSnapshotCodec,
       current: (): Uint8Array => this.#replica.save(),
-      ...(covered === undefined
-        ? {}
-        : { load: (save: Uint8Array): void => this.#load(save, covered) }),
+      ...(covered === undefined ? {} : { load: (save: Uint8Array): void => this.#load(save) }),
     };
   }
 
-  #load(
-    save: Uint8Array,
-    covered: NonNullable<ServiceControlDataProfileOptions["coveredUnits"]>,
-  ): void {
-    const units = covered(save);
-    const offered = units.map((unit) => ({
+  #load(save: Uint8Array): void {
+    const { coveredUnitBatches, coveredUnits } = this.#options;
+    // Each unit the Snapshot carries, kept as its id and change hash only: the bytes are released
+    // with their batch (the replica holds its own admitted copy).
+    // One unit per change (§2.5): the first to carry a hash is its carrier, as in the loader.
+    const carried: { unitId: DataUnitId; hash: string }[] = [];
+    const named = new Set<string>();
+    const record = (
+      batch: readonly (ServiceControlProfileUnit & { readonly bytes: Uint8Array })[],
+    ) => {
+      for (const unit of batch) {
+        const hash = refusedChangeHash(unit.bytes);
+        if (hash === undefined || named.has(hash)) continue;
+        named.add(hash);
+        carried.push({ unitId: unit.unitId, hash });
+      }
+    };
+    const batches = function* (
+      source: Iterable<readonly (ServiceControlProfileUnit & { readonly bytes: Uint8Array })[]>,
+      offer: (
+        unit: ServiceControlProfileUnit & { readonly bytes: Uint8Array },
+      ) => ServiceControlUnit,
+    ) {
+      for (const batch of source) {
+        record(batch);
+        yield batch.map(offer);
+      }
+    };
+    const offer = (unit: ServiceControlProfileUnit & { readonly bytes: Uint8Array }) => ({
       signer: unit.actor,
       actorSeq: unit.seq,
       signerClass: this.#options.signerClassOf(unit),
       bytes: unit.bytes,
-    }));
-    const replica = ServiceControlReplica.fromSave(
+    });
+    const source =
+      coveredUnitBatches !== undefined
+        ? coveredUnitBatches(save)
+        : [(coveredUnits as NonNullable<typeof coveredUnits>)(save)];
+    const replica = ServiceControlReplica.fromSaveBatches(
       save,
       this.#options,
-      offered,
+      batches(source, offer),
       this.#options.snapshotLimits,
     );
     // Changes held outside the Snapshot survive: they are admitted again on top of it.
     const outside = this.#replica.unitsMissingFrom(replica);
     this.#replica = replica;
-    for (const unit of units) {
-      const hash = refusedChangeHash(unit.bytes);
-      if (hash !== undefined && replica.hasChange(hash)) {
-        const k = toHex(unit.unitId);
+    for (const { unitId, hash } of carried) {
+      if (replica.hasChange(hash)) {
+        const k = toHex(unitId);
         this.#pending.delete(k);
         this.#held.delete(k);
-        this.#merged.set(k, { unitId: unit.unitId, hash });
+        this.#merged.set(k, { unitId, hash });
       }
     }
     // Merged units the Snapshot does not carry wait until the retry admits them.

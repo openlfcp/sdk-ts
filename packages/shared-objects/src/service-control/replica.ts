@@ -7,6 +7,7 @@ import {
   toBase64url,
   toHex,
 } from "@openlfcp/core";
+import { sha256 } from "@openlfcp/crypto";
 import { checkChangeActor } from "../admission/actor.js";
 import {
   type CheckedChange,
@@ -125,6 +126,8 @@ const refusal = (
  * peak memory does not grow with the length of C's history.
  */
 const SNAPSHOT_SLICE = 64;
+/** Units a Snapshot load may hold waiting for a dependency beyond one batch (causal delivery). */
+const SNAPSHOT_WAITING_MAX = 1024;
 /**
  * The shadow's undo log while a Snapshot's history is admitted: each entry keeps a change's
  * decode, and the default window (256) of them was promoted to V8's old generation and cost
@@ -215,70 +218,100 @@ export class ServiceControlReplica {
     verifiedUnits: readonly ServiceControlUnit[],
     limits: SnapshotLimits = SNAPSHOT_LIMITS_FLOOR,
   ): ServiceControlReplica {
+    return ServiceControlReplica.fromSaveBatches(save, options, [verifiedUnits], limits);
+  }
+
+  /**
+   * fromSave with the verified carrying units given in batches, each released after its
+   * writer-class admission (A§3.5, svc-7): a cold client never holds the units of a long history
+   * at once, only one batch beyond the replica. Every change of the Snapshot is still admitted
+   * against the unit that carries it, byte for byte; units may come in any order (one that
+   * waits for its dependency is held, as in any receive) and a unit the Snapshot does not carry
+   * is ignored.
+   */
+  static fromSaveBatches(
+    save: Uint8Array,
+    options: ServiceControlOptions,
+    batches: Iterable<readonly ServiceControlUnit[]>,
+    limits: SnapshotLimits = SNAPSHOT_LIMITS_FLOOR,
+  ): ServiceControlReplica {
     checkSaveHeader(save);
     checkSnapshotExpansion(save, limits);
-    let changes: Uint8Array[];
     let loaded: A.Doc<unknown> | undefined;
+    // The Snapshot's changes by hash, each as a digest of its bytes (32 B, not the change).
+    const expected = new Map<string, Uint8Array>();
+    let initial = 0;
     try {
       loaded = A.load(save);
-      changes = A.getAllChanges(loaded);
+      for (const bytes of A.getAllChanges(loaded)) {
+        const hash = refusedChangeHash(bytes) ?? checkChange(bytes).hash;
+        expected.set(hash, sha256(bytes));
+        if (changeDependencyCount(bytes) === 0) initial++;
+      }
     } catch (e) {
       if (loaded !== undefined) A.free(loaded);
       if (isWasmTrap(e)) throw e;
       refuseServiceControl("INVALID_AUTOMERGE_BYTES", `invalid snapshot: ${String(e)}`);
     }
-    // A§3.5 (E-030): the units are found by hash alone. Admission decodes each that carries a
-    // change of the Snapshot (refusing bytes it cannot admit), a slice at a time, keeping no decode.
-    const byHash = new Map<string, ServiceControlUnit>();
-    for (const unit of verifiedUnits) {
-      // The unit is named by its current bytes, as replay names it: a decode handed with it may be
-      // stale (the buffer changed since), and replay then checks the bytes anew.
-      const hash = refusedChangeHash(unit.bytes);
-      if (hash !== undefined) byHash.set(hash, unit);
+    // The loaded document is the engine's from the start, not built again from the admitted
+    // changes; admission reads it at each change's heads. Admitted in full, it holds exactly the
+    // admitted history.
+    const replica = new ServiceControlReplica(options, loaded, SNAPSHOT_SHADOW_WINDOW);
+    const fail = (error?: ServiceControlRefusal, message?: string): never => {
+      A.free(replica.#doc);
+      throw Object.assign(
+        new LfcpError(
+          "PROFILE_INVALID",
+          error?.message ?? message ?? "snapshot has missing changes",
+        ),
+        { diagnostic: error?.diagnostic ?? "INVALID_AUTOMERGE_BYTES" },
+      );
+    };
+    if (initial !== 1) {
+      A.free(replica.#doc);
+      refuseServiceControl("INVALID_ROOT", "a snapshot contains one initial change");
     }
-    let initial = 0;
-    let missing: string | undefined;
-    const units: ServiceControlUnit[] = [];
-    for (const bytes of changes) {
-      const hash = refusedChangeHash(bytes);
-      const unit = hash === undefined ? undefined : byHash.get(hash);
-      if (changeDependencyCount(bytes) === 0) initial++;
-      if (unit !== undefined && bytesEqual(unit.bytes, bytes)) units.push(unit);
-      else missing ??= hash ?? checkChange(bytes).hash;
+    const seen = new Set<string>();
+    let waiting = 0;
+    for (const batch of batches) {
+      const carried: ServiceControlUnit[] = [];
+      for (const unit of batch) {
+        // The unit is named by its current bytes, as replay names it.
+        const hash = refusedChangeHash(unit.bytes);
+        const digest = hash === undefined ? undefined : expected.get(hash);
+        if (hash === undefined || digest === undefined || seen.has(hash)) continue;
+        if (!bytesEqual(sha256(unit.bytes), digest)) continue;
+        seen.add(hash);
+        carried.push(unit);
+      }
+      // Admitted in slices: the decodes of one slice are all a batch holds beyond the replica.
+      for (let i = 0; i < carried.length; i += SNAPSHOT_SLICE) {
+        const result = replica.receiveChanges(carried.slice(i, i + SNAPSHOT_SLICE));
+        if (result.refused[0] !== undefined) return fail(result.refused[0]);
+        waiting = result.waiting.length;
+      }
+      // Covered units come in causal order: only a bounded few may wait across batches.
+      if (waiting > SNAPSHOT_WAITING_MAX + batch.length) {
+        A.free(replica.#doc);
+        throw new LfcpError(
+          "MISSING_DEPENDENCY",
+          "snapshot covered units must be supplied in causal order",
+        );
+      }
     }
-    changes = [];
-    if (initial !== 1 || missing !== undefined) {
-      A.free(loaded);
-      if (initial !== 1)
-        refuseServiceControl("INVALID_ROOT", "a snapshot contains one initial change");
+    if (seen.size !== expected.size) {
+      const missing = [...expected.keys()].find((h) => !seen.has(h)) as string;
+      A.free(replica.#doc);
       throw new LfcpError(
         "MISSING_DEPENDENCY",
         `snapshot change ${missing} needs its verified carrying unit`,
       );
     }
-    // A§3.5 (E-030): the loaded document is the engine's from the start, not built again from
-    // the admitted changes; admission reads it at each change's heads. Admitted in full, it holds
-    // exactly the admitted history.
-    const replica = new ServiceControlReplica(options, loaded, SNAPSHOT_SHADOW_WINDOW);
-    // Admitted in causal slices (getAllChanges orders them so): the decodes of one slice are all
-    // a slice holds, not the whole history at once.
-    let error: ServiceControlRefusal | undefined;
-    let waiting = 0;
-    for (let i = 0; i < units.length; i += SNAPSHOT_SLICE) {
-      const result = replica.receiveChanges(units.slice(i, i + SNAPSHOT_SLICE));
-      error ??= result.refused[0];
-      if (error !== undefined) break;
-      waiting = result.waiting.length;
-    }
-    if (error === undefined && waiting === 0 && replica.#accepted.size === units.length) {
+    if (waiting === 0 && replica.#accepted.size === expected.size) {
       replica.#admission.caughtUp();
       return replica;
     }
-    A.free(replica.#doc);
-    throw Object.assign(
-      new LfcpError("PROFILE_INVALID", error?.message ?? "snapshot has missing changes"),
-      { diagnostic: error?.diagnostic ?? "INVALID_AUTOMERGE_BYTES" },
-    );
+    return fail();
   }
 
   static fromSnapshot(

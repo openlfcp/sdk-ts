@@ -197,6 +197,56 @@ describe("ServiceControlDataProfile.snapshotBinding().load: a Snapshot with admi
     expect(profile.state().approvals).toEqual({});
   });
 
+  it("loads the Snapshot from covered units in batches, in any order, and releases them", () => {
+    const { units, save, held } = offered();
+    const batched = new ServiceControlDataProfile({
+      ...options,
+      signerClassOf,
+      coveredUnitBatches: () => [...held].reverse().map((u) => [u]),
+    });
+    batched.snapshotBinding().load?.(save);
+    for (const u of units.slice(0, 3)) expect(batched.has(u.unit.unitId)).toBe(true);
+    const whole = new ServiceControlDataProfile({
+      ...options,
+      signerClassOf,
+      coveredUnits: () => held,
+    });
+    whole.snapshotBinding().load?.(save);
+    expect(batched.state()).toEqual(whole.state());
+    // A change whose carrying unit is in no batch, or whose bytes differ, still fails admission.
+    const missing = new ServiceControlDataProfile({
+      ...options,
+      signerClassOf,
+      coveredUnitBatches: () => [held.slice(0, 2)],
+    });
+    expect(() => missing.snapshotBinding().load?.(save)).toThrowError(
+      expect.objectContaining({ code: "MISSING_DEPENDENCY" }),
+    );
+    expect(missing.state().status).toBeUndefined();
+    // The writer-class check runs on every unit of every batch.
+    const refusing = new ServiceControlDataProfile({
+      ...options,
+      signerClassOf: (u) => (toHex(u.actor) === toHex(B) ? "other" : signerClassOf(u)),
+      coveredUnitBatches: () => held.map((u) => [u]),
+    });
+    expect(() => refusing.snapshotBinding().load?.(save)).toThrowError(
+      expect.objectContaining({ code: "PROFILE_INVALID", diagnostic: "UNAUTHORIZED_WRITER" }),
+    );
+  });
+
+  it("counts only the first unit to carry a change as merged", () => {
+    const { save, held } = offered();
+    const twin = { ...(held[1] as (typeof held)[number]), unitId: unitId() };
+    const profile = new ServiceControlDataProfile({
+      ...options,
+      signerClassOf,
+      coveredUnitBatches: () => [[...held, twin]],
+    });
+    profile.snapshotBinding().load?.(save);
+    expect(profile.has((held[1] as (typeof held)[number]).unitId)).toBe(true);
+    expect(profile.has(twin.unitId)).toBe(false);
+  });
+
   it("admits against the class at control_ref: a failed admission leaves the state, replay follows", () => {
     const { units, save, held } = offered();
     // The host's table gives the service write no class: its change is refused as a unit would be.
