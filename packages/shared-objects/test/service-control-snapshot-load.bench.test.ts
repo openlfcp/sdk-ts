@@ -87,7 +87,9 @@ describe.skipIf(dir === undefined)("C Snapshot load benchmark", () => {
     console.log(
       `BENCH units=${units.length} load ms=${times
         .map((t) => t.toFixed(0))
-        .join("/")} median=${[...times].sort((a, b) => a - b)[1]?.toFixed(0)} peakRSS=${peak.toFixed(0)} MiB`,
+        .join(
+          "/",
+        )} median=${[...times].sort((a, b) => a - b)[1]?.toFixed(0)} peakRSS=${peak.toFixed(0)} MiB`,
     );
   }, 900_000);
 });
