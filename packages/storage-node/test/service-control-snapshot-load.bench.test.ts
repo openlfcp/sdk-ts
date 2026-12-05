@@ -1,4 +1,5 @@
 // svc-4: local micro-benchmark of loading a Snapshot of C whose ~21k covered units are admitted
+// (Node-only: it uses a scratch directory, and runs on the built shared-objects, so build first)
 // (ServiceControlDataProfile.snapshotBinding().load). Not part of the suite: it runs only with
 // LFCP_BENCH_DIR set (a scratch directory holding the generated year, so a capped run measures the
 // load alone):
@@ -13,9 +14,12 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { dataUnitId, type PrincipalId } from "@openlfcp/core";
+import {
+  ServiceControlDataProfile,
+  ServiceControlReplica,
+} from "@openlfcp/shared-objects/service-control";
 import { describe, it } from "vitest";
-import { ServiceControlDataProfile, ServiceControlReplica } from "../src/service-control/index.js";
-import { syntheticYear } from "./support/service-control-year.js";
+import { syntheticYear } from "../../shared-objects/test/support/service-control-year.js";
 
 const dir = process.env.LFCP_BENCH_DIR;
 const DAYS = Number(process.env.LFCP_BENCH_DAYS ?? 395);
