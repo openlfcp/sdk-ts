@@ -22,6 +22,7 @@
 //   actors);
 // - for a Snapshot, the bytes of all column data after inflation.
 
+import { toHex } from "@openlfcp/core";
 import { Inflate } from "fflate";
 import { ProfileInvalidError } from "../profile-invalid.js";
 
@@ -281,8 +282,7 @@ function lengthPrefixedList(
   return out;
 }
 
-const toHexString = (b: Uint8Array): string =>
-  Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+const toHexString = toHex;
 
 /**
  * Each column's value limit: a column that shares its id with a group
