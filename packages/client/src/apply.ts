@@ -370,6 +370,9 @@ const profileUnit = (view: ControlView, r: Accepted): ProfileUnit => ({
   ...controlAt(view, r.controlHead),
 });
 
+/** The detail of a unit dropLocal marked "local-failure": a confirmed local drop, not content. */
+export const DROPPED_UNIT_DETAIL = "refused by the server; dropped";
+
 export class DataUnitApplier {
   readonly #options: DataUnitApplierOptions;
   readonly #handlers: ReadonlyMap<string, DataProfileHandler<unknown>>;
@@ -1355,7 +1358,7 @@ export class DataUnitApplier {
           op: "set-data-unit-status",
           unitId,
           status: "local-failure",
-          detail: "refused by the server; dropped",
+          detail: DROPPED_UNIT_DETAIL,
         },
         { op: "set-accepted", unitId, accepted: false },
       ]),
