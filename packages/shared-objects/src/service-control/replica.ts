@@ -236,6 +236,7 @@ export class ServiceControlReplica {
     options: ServiceControlOptions,
     batches: Iterable<readonly ServiceControlUnit[]>,
     limits: SnapshotLimits = SNAPSHOT_LIMITS_FLOOR,
+    onCarrier?: (unit: ServiceControlUnit) => void,
   ): ServiceControlReplica {
     checkSaveHeader(save);
     checkSnapshotExpansion(save, limits);
@@ -275,23 +276,51 @@ export class ServiceControlReplica {
     }
     const seen = new Set<string>();
     let waiting = 0;
+    // Each twin carrier is checked as its own unit (actor, sequence, signer class) and against the
+    // class its change was admitted under; one that disagrees fails the load. A twin whose change
+    // still waits for a dependency is checked once the batches are done (false: not yet known).
+    const late: ServiceControlUnit[] = [];
+    const checkTwin = (unit: ServiceControlUnit): boolean => {
+      try {
+        const change = checkedChange(unit.bytes, unit.change);
+        checkServiceControlUnit(change, unit, options);
+        const admitted = replica.#classes.get(change.hash);
+        if (admitted === undefined) return false;
+        if (replica.#admission.writerClassAt(change.deps, unit) !== admitted)
+          refuseServiceControl("UNAUTHORIZED_WRITER", "a carrier's writer class differs");
+      } catch (e) {
+        if (isWasmTrap(e)) throw e;
+        return fail(refusal(refusedChangeHash(unit.bytes), e));
+      }
+      onCarrier?.(unit);
+      return true;
+    };
     for (const batch of batches) {
       const carried: ServiceControlUnit[] = [];
+      const twins: ServiceControlUnit[] = [];
       for (const unit of batch) {
         // The unit is named by its current bytes, as replay names it.
         const hash = refusedChangeHash(unit.bytes);
         const digest = hash === undefined ? undefined : expected.get(hash);
-        if (hash === undefined || digest === undefined || seen.has(hash)) continue;
+        if (hash === undefined || digest === undefined) continue;
         if (!bytesEqual(sha256(unit.bytes), digest)) continue;
+        // Another carrier of a change: admitted once, but checked against its own unit below.
+        if (seen.has(hash)) {
+          twins.push(unit);
+          continue;
+        }
         seen.add(hash);
         carried.push(unit);
       }
       // Admitted in slices: the decodes of one slice are all a batch holds beyond the replica.
       for (let i = 0; i < carried.length; i += SNAPSHOT_SLICE) {
-        const result = replica.receiveChanges(carried.slice(i, i + SNAPSHOT_SLICE));
+        const slice = carried.slice(i, i + SNAPSHOT_SLICE);
+        const result = replica.receiveChanges(slice);
         if (result.refused[0] !== undefined) return fail(result.refused[0]);
         waiting = result.waiting.length;
+        if (onCarrier !== undefined) for (const unit of slice) onCarrier(unit);
       }
+      for (const unit of twins) if (!checkTwin(unit)) late.push(unit);
       // Covered units come in causal order: only a bounded few may wait across batches.
       if (waiting > SNAPSHOT_WAITING_MAX + batch.length) {
         A.free(replica.#doc);
@@ -301,6 +330,7 @@ export class ServiceControlReplica {
         );
       }
     }
+    for (const unit of late) if (!checkTwin(unit)) return fail();
     if (seen.size !== expected.size) {
       const missing = [...expected.keys()].find((h) => !seen.has(h)) as string;
       A.free(replica.#doc);

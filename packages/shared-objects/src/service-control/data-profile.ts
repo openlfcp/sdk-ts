@@ -447,15 +447,13 @@ export class ServiceControlDataProfile {
     // with their batch (the replica holds its own admitted copy).
     // Every unit that carries a change counts as merged, as #settle counts them (a change's hash
     // names its bytes, so a twin carrier is byte for byte the admitted change).
+    // Only a carrier the replica verified (its own actor, sequence and class) is recorded.
     const carried: { unitId: DataUnitId; hash: string }[] = [];
-    const record = (
-      batch: readonly (ServiceControlProfileUnit & { readonly bytes: Uint8Array })[],
-    ) => {
-      for (const unit of batch) {
-        const hash = refusedChangeHash(unit.bytes);
-        if (hash === undefined) continue;
-        carried.push({ unitId: unit.unitId, hash });
-      }
+    const ids = new WeakMap<ServiceControlUnit, DataUnitId>();
+    const record = (unit: ServiceControlUnit) => {
+      const unitId = ids.get(unit);
+      const hash = refusedChangeHash(unit.bytes);
+      if (unitId !== undefined && hash !== undefined) carried.push({ unitId, hash });
     };
     const batches = function* (
       source: Iterable<readonly (ServiceControlProfileUnit & { readonly bytes: Uint8Array })[]>,
@@ -463,10 +461,12 @@ export class ServiceControlDataProfile {
         unit: ServiceControlProfileUnit & { readonly bytes: Uint8Array },
       ) => ServiceControlUnit,
     ) {
-      for (const batch of source) {
-        record(batch);
-        yield batch.map(offer);
-      }
+      for (const batch of source)
+        yield batch.map((u) => {
+          const unit = offer(u);
+          ids.set(unit, u.unitId);
+          return unit;
+        });
     };
     const offer = (unit: ServiceControlProfileUnit & { readonly bytes: Uint8Array }) => ({
       signer: unit.actor,
@@ -483,6 +483,7 @@ export class ServiceControlDataProfile {
       this.#options,
       batches(source, offer),
       this.#options.snapshotLimits,
+      record,
     );
     // Changes held outside the Snapshot survive: they are admitted again on top of it.
     const outside = this.#replica.unitsMissingFrom(replica);

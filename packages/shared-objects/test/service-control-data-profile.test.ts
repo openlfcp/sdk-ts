@@ -250,6 +250,28 @@ describe("ServiceControlDataProfile.snapshotBinding().load: a Snapshot with admi
     expect(profile.state().status).toBeDefined();
   });
 
+  it("checks a twin carrier against its own unit: a wrong class or actor fails the load", () => {
+    const { save, held } = offered();
+    const first = held[1] as (typeof held)[number];
+    const load = (twin: unknown, classOf = signerClassOf) =>
+      new ServiceControlDataProfile({
+        ...options,
+        signerClassOf: classOf,
+        coveredUnitBatches: () => [[...held, twin as (typeof held)[number]]],
+      })
+        .snapshotBinding()
+        .load?.(save);
+    // A twin whose signer class differs from the admitted one is refused, not counted as merged.
+    const twin = { ...first, unitId: unitId() };
+    expect(() =>
+      load(twin, (u) => (u.unitId === twin.unitId ? "other" : signerClassOf(u))),
+    ).toThrowError(expect.objectContaining({ code: "PROFILE_INVALID" }));
+    // A twin signed by another actor fails the actor check of its own unit.
+    expect(() => load({ ...twin, actor: B })).toThrowError(
+      expect.objectContaining({ code: "PROFILE_INVALID" }),
+    );
+  });
+
   it("admits against the class at control_ref: a failed admission leaves the state, replay follows", () => {
     const { units, save, held } = offered();
     // The host's table gives the service write no class: its change is refused as a unit would be.
