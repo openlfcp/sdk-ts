@@ -1,4 +1,4 @@
-// A§3.5 (svc-7): a bench of the cold client's peak RSS on a synthetic 365-day history, in a
+// A§3.5 (svc-7): a bench of the cold client's load time and peak RSS on a synthetic 365-day history, in a
 // process of its own with the capped V8 heap (V8_CAPS: --max-old-space-size=200
 // --max-semi-space-size=4). The covered units reach the profile in batches and are released after
 // their writer-class check; the Snapshot's changes are all still admitted against them. Runs with
@@ -15,11 +15,13 @@ declare const console: { info(...a: unknown[]): void };
 
 const full = process.env.LFCP_RSS_BENCH === "1";
 const days = Number(process.env.LFCP_RSS_DAYS ?? (full ? 365 : 28));
+/** A§3.5: the cold connect (latest Snapshot and the tail) takes at most 10 s. */
+const COLD_LIMIT_MS = 10_000;
 /** The owner's 350 MiB budget (Q-16 (B), Q-17 (A); DECISIONS E27), in bytes. */
 const RSS_LIMIT_BYTES = 367_001_600;
 
-describe("A§3.5 cold client peak RSS", () => {
-  it(`stays within 350 MiB on ${days} days of history`, () => {
+describe("A§3.5 cold client load time and peak RSS", () => {
+  it(`loads within 10 s and 350 MiB on ${days} days of history`, () => {
     const year = syntheticYear({ days, snapshotEveryDays: 7 });
     // The worst case: a client connecting just before the next Snapshot, the tail a whole period.
     const at = year.snapshots.at(-2) ?? year.units.length;
@@ -31,6 +33,7 @@ describe("A§3.5 cold client peak RSS", () => {
     console.info(
       `svc-7 cold client RSS: ${JSON.stringify({ days, flags: V8_CAPS, units: year.units.length, coveredUnits: at, tail, figures })}`,
     );
+    expect(figures.coldConnectMs).toBeLessThanOrEqual(COLD_LIMIT_MS);
     // maxRSS is in KiB, converted to bytes without rounding.
     expect(figures.peakRssBytes).toBeLessThanOrEqual(RSS_LIMIT_BYTES);
   }, 3_600_000);
