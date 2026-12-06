@@ -23,6 +23,7 @@ export {
 export {
   type ServiceControlBatchResult,
   type ServiceControlChanged,
+  type ServiceControlCoveredUnit,
   ServiceControlDataProfile,
   type ServiceControlDataProfileOptions,
   type ServiceControlListenerFailure,

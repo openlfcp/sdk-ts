@@ -54,6 +54,16 @@ export interface ServiceControlProfileUnit {
   readonly control?: unknown;
 }
 
+/**
+ * A verified unit carrying a change of a Snapshot: its bytes, and the change checkChange returned
+ * for them when the caller has it (the decode of the unit's value, which is such a change), so
+ * that admission does not walk the same bytes again (A§3.5, svc-7).
+ */
+export type ServiceControlCoveredUnit = ServiceControlProfileUnit & {
+  readonly bytes: Uint8Array;
+  readonly change?: CheckedChange;
+};
+
 export interface ServiceControlDataProfileOptions extends ServiceControlOptions {
   /** §2.3 at the unit's control_ref; a unit without it is of class `other`. */
   readonly signerClassOf: (unit: ServiceControlProfileUnit) => ServiceControlSignerClass;
@@ -63,9 +73,7 @@ export interface ServiceControlDataProfileOptions extends ServiceControlOptions 
    * Snapshot does not cover is ignored). Absent: a Snapshot of C is not
    * loaded and the units are replayed.
    */
-  readonly coveredUnits?: (
-    save: Uint8Array,
-  ) => readonly (ServiceControlProfileUnit & { readonly bytes: Uint8Array })[];
+  readonly coveredUnits?: (save: Uint8Array) => readonly ServiceControlCoveredUnit[];
   /**
    * §2.5, svc-7: `coveredUnits` in batches. The profile admits each batch against the
    * Snapshot's changes and lets it go before the next is read, so a cold client holds one batch,
@@ -77,7 +85,7 @@ export interface ServiceControlDataProfileOptions extends ServiceControlOptions 
    */
   readonly coveredUnitBatches?: (
     save: Uint8Array,
-  ) => Iterable<readonly (ServiceControlProfileUnit & { readonly bytes: Uint8Array })[]>;
+  ) => Iterable<readonly ServiceControlCoveredUnit[]>;
   /** Snapshot expansion limits (SOP §13.1) for a loaded Snapshot; the floor by default. */
   readonly snapshotLimits?: SnapshotLimits;
 }
@@ -456,10 +464,8 @@ export class ServiceControlDataProfile {
       if (unitId !== undefined && hash !== undefined) carried.push({ unitId, hash });
     };
     const batches = function* (
-      source: Iterable<readonly (ServiceControlProfileUnit & { readonly bytes: Uint8Array })[]>,
-      offer: (
-        unit: ServiceControlProfileUnit & { readonly bytes: Uint8Array },
-      ) => ServiceControlUnit,
+      source: Iterable<readonly ServiceControlCoveredUnit[]>,
+      offer: (unit: ServiceControlCoveredUnit) => ServiceControlUnit,
     ) {
       for (const batch of source)
         yield batch.map((u) => {
@@ -468,11 +474,12 @@ export class ServiceControlDataProfile {
           return unit;
         });
     };
-    const offer = (unit: ServiceControlProfileUnit & { readonly bytes: Uint8Array }) => ({
+    const offer = (unit: ServiceControlCoveredUnit) => ({
       signer: unit.actor,
       actorSeq: unit.seq,
       signerClass: this.#options.signerClassOf(unit),
       bytes: unit.bytes,
+      ...(unit.change === undefined ? {} : { change: unit.change }),
     });
     const source =
       coveredUnitBatches !== undefined
