@@ -225,9 +225,11 @@ export class ServiceControlReplica {
    * fromSave with the verified carrying units given in batches, each released after its
    * writer-class admission (A§3.5, svc-7): a cold client never holds the units of a long history
    * at once, only one batch beyond the replica. Every change of the Snapshot is still admitted
-   * against the unit that carries it, byte for byte; units may come in any order (one that
-   * waits for its dependency is held, as in any receive) and a unit the Snapshot does not carry
-   * is ignored.
+   * against the unit that carries it, byte for byte; a unit the Snapshot does not carry is
+   * ignored. Causal order is required across batches: a unit whose dependency is in a later
+   * batch waits (as in any receive), and once more than SNAPSHOT_WAITING_MAX (1024) units wait
+   * beyond a batch the load fails with MISSING_DEPENDENCY instead of holding the history. Within
+   * a batch, and across batches within that bound, order does not matter.
    */
   static fromSaveBatches(
     save: Uint8Array,

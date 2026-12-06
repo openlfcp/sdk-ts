@@ -70,7 +70,10 @@ export interface ServiceControlDataProfileOptions extends ServiceControlOptions 
    * §2.5, svc-7: `coveredUnits` in batches. The profile admits each batch against the
    * Snapshot's changes and lets it go before the next is read, so a cold client holds one batch,
    * not the history the Snapshot covers. Preferred over `coveredUnits` when both are given; every
-   * change is still admitted against the unit that carries it.
+   * change is still admitted against the unit that carries it. Batches must come in causal order
+   * (a unit after the units its change depends on, as each actor's units and C's history are
+   * fetched): a load that finds more than a bounded few units still waiting for a dependency
+   * between batches fails with MISSING_DEPENDENCY and the units are replayed instead.
    */
   readonly coveredUnitBatches?: (
     save: Uint8Array,
@@ -442,16 +445,15 @@ export class ServiceControlDataProfile {
     const { coveredUnitBatches, coveredUnits } = this.#options;
     // Each unit the Snapshot carries, kept as its id and change hash only: the bytes are released
     // with their batch (the replica holds its own admitted copy).
-    // One unit per change (§2.5): the first to carry a hash is its carrier, as in the loader.
+    // Every unit that carries a change counts as merged, as #settle counts them (a change's hash
+    // names its bytes, so a twin carrier is byte for byte the admitted change).
     const carried: { unitId: DataUnitId; hash: string }[] = [];
-    const named = new Set<string>();
     const record = (
       batch: readonly (ServiceControlProfileUnit & { readonly bytes: Uint8Array })[],
     ) => {
       for (const unit of batch) {
         const hash = refusedChangeHash(unit.bytes);
-        if (hash === undefined || named.has(hash)) continue;
-        named.add(hash);
+        if (hash === undefined) continue;
         carried.push({ unitId: unit.unitId, hash });
       }
     };
