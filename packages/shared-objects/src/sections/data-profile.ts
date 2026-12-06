@@ -119,6 +119,11 @@ export interface SectionsCommitBinding {
   stage(intents: readonly unknown[]): SectionsStagedOperation | null;
   /** SDK-SECTIONS-INTEGRATION-01 §4.3: ready or importing; undefined before section.create. */
   section(): "ready" | "importing" | undefined;
+  /** The checkpoint of the current state, to persist after a rollback (dropRejected). */
+  checkpointWrite(): {
+    readonly op: "put-profile-checkpoint";
+    readonly checkpoint: SectionsCheckpoint;
+  };
 }
 
 /** SDK-SECTIONS-INTEGRATION-01 §5 nodes-changed: what changed, and why. */
@@ -276,6 +281,7 @@ export class SharedSectionsDataProfile {
     return {
       codec,
       section: () => this.#replica.sectionState(),
+      checkpointWrite: () => ({ op: "put-profile-checkpoint", checkpoint: this.checkpoint() }),
       stage: (intents) => {
         const staged = this.#replica.stage(intents as readonly SectionIntent[]);
         if (staged === null) return null;
