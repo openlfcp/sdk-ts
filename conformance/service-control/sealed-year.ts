@@ -7,6 +7,8 @@ import {
   type DataProfileHandler,
   DataUnitApplier,
   type DataUnitApplierOptions,
+  leafPayload,
+  signChain,
 } from "@openlfcp/client";
 import {
   type ControlRecordId,
@@ -56,7 +58,10 @@ const BRIDGE = signer(12);
 const DEK0 = importResourceDEK(bytes32(90));
 
 /** C's Control chain: the root's Genesis, then data/read and data/write for the bridge. */
-function chainOf(resource: Uint8Array): Extract<ChainResult, { kind: "linear" }> {
+function chainOf(resource: Uint8Array): {
+  chain: Extract<ChainResult, { kind: "linear" }>;
+  records: Uint8Array[];
+} {
   const records: Uint8Array[] = [];
   let head: ControlRecordId | null = null;
   const add = (body: ControlBody) => {
@@ -76,10 +81,27 @@ function chainOf(resource: Uint8Array): Extract<ChainResult, { kind: "linear" }>
     endpoints: [{ url: "wss://a.example.test", priority: 0n }],
     coordinatorUrl: "wss://a.example.test",
   });
-  add({ type: "CAPABILITY_GRANT", subject: BRIDGE.descriptor, abilities: [1n, 2n], delegable: [] });
+  // The bridge is also bound as a kind-1 device of the root, so that a writer's class resolves
+  // from the chain at control_ref (serviceControlSignerClass) as a host resolves it.
+  const so_far = validateControlChain(records);
+  if (so_far.kind !== "linear") throw new Error(so_far.kind);
+  add({
+    type: "DEVICE_GRANT",
+    root: ROOT.descriptor.principalId,
+    chain: signChain(
+      so_far.state,
+      ROOT,
+      leafPayload(ROOT.descriptor.principalId, BRIDGE.descriptor, 1, [1n, 2n], [resource as never]),
+    ),
+  });
   const chain = validateControlChain(records);
-  if (chain.kind !== "linear") throw new Error(chain.kind);
-  return chain;
+  if (chain.kind !== "linear")
+    throw new Error(
+      JSON.stringify(chain, (_, v) =>
+        typeof v === "bigint" ? String(v) : v instanceof Uint8Array ? undefined : v,
+      ).slice(0, 400),
+    );
+  return { chain, records };
 }
 
 /** `days` of history of C, each change a Data Unit chained to its actor's previous one. */
@@ -94,7 +116,7 @@ export async function sealedYear(days: number, snapshotEveryDays = 1) {
     root: ROOT.descriptor.principalId,
     bridge: BRIDGE.descriptor.principalId,
   });
-  const view = chainOf(year.options.resource);
+  const { chain: view, records: chainRecords } = chainOf(year.options.resource);
   const resourceId = year.options.resource;
   const sequences = new InMemoryActorSequenceReservation();
   const previous = new Map<string, DataUnitId>();
@@ -149,5 +171,5 @@ export async function sealedYear(days: number, snapshotEveryDays = 1) {
     });
     return created.bytes;
   };
-  return { view, resourceId, sealed, client, year, snapshot, root: ROOT, dek: DEK0 };
+  return { view, chainRecords, resourceId, sealed, client, year, snapshot, root: ROOT, dek: DEK0 };
 }
