@@ -4,6 +4,16 @@ All eight `@openlfcp/*` packages are released together, at one version.
 Until 1.0, a minor version may change APIs; a patch version does not
 remove or rename any.
 
+## 0.6.3 — 2026-12-06
+
+A patch release for the cold client on a long history of C (service-control).
+Loading a Snapshot through `coveredUnitBatches` now counts every unit that
+carries an admitted change as merged, as the unit-by-unit path does (0.6.2
+counted only the first carrier). The causal-order requirement of
+`coveredUnitBatches` and `ServiceControlReplica.fromSaveBatches` is
+documented. The cold-client bench now also asserts the 10 s load budget next
+to the 350 MiB peak-RSS budget. No export is removed or renamed.
+
 ## 0.6.2 — 2026-12-05
 
 A patch release for the cold client's memory on a long history of C
