@@ -263,9 +263,9 @@ describe("ServiceControlDataProfile.snapshotBinding().load: a Snapshot with admi
         .load?.(save);
     // A twin whose signer class differs from the admitted one is refused, not counted as merged.
     const twin = { ...first, unitId: unitId() };
-    expect(() =>
-      load(twin, (u) => (u.unitId === twin.unitId ? "other" : signerClassOf(u))),
-    ).toThrowError(expect.objectContaining({ code: "PROFILE_INVALID" }));
+    expect(() => load(twin, (u) => (u === twin ? "other" : signerClassOf(u)))).toThrowError(
+      expect.objectContaining({ code: "PROFILE_INVALID" }),
+    );
     // A twin signed by another actor fails the actor check of its own unit.
     expect(() => load({ ...twin, actor: B })).toThrowError(
       expect.objectContaining({ code: "PROFILE_INVALID" }),
