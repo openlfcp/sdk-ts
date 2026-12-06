@@ -70,7 +70,10 @@ export interface ServiceControlDataProfileOptions extends ServiceControlOptions 
    * §2.5, svc-7: `coveredUnits` in batches. The profile admits each batch against the
    * Snapshot's changes and lets it go before the next is read, so a cold client holds one batch,
    * not the history the Snapshot covers. Preferred over `coveredUnits` when both are given; every
-   * change is still admitted against the unit that carries it.
+   * change is still admitted against the unit that carries it. Batches must come in causal order
+   * (a unit after the units its change depends on, as each actor's units and C's history are
+   * fetched): a load that finds more than a bounded few units still waiting for a dependency
+   * between batches fails with MISSING_DEPENDENCY and the units are replayed instead.
    */
   readonly coveredUnitBatches?: (
     save: Uint8Array,
@@ -442,18 +445,15 @@ export class ServiceControlDataProfile {
     const { coveredUnitBatches, coveredUnits } = this.#options;
     // Each unit the Snapshot carries, kept as its id and change hash only: the bytes are released
     // with their batch (the replica holds its own admitted copy).
-    // One unit per change (§2.5): the first to carry a hash is its carrier, as in the loader.
+    // Every unit that carries a change counts as merged, as #settle counts them (a change's hash
+    // names its bytes, so a twin carrier is byte for byte the admitted change).
+    // Only a carrier the replica verified (its own actor, sequence and class) is recorded.
     const carried: { unitId: DataUnitId; hash: string }[] = [];
-    const named = new Set<string>();
-    const record = (
-      batch: readonly (ServiceControlProfileUnit & { readonly bytes: Uint8Array })[],
-    ) => {
-      for (const unit of batch) {
-        const hash = refusedChangeHash(unit.bytes);
-        if (hash === undefined || named.has(hash)) continue;
-        named.add(hash);
-        carried.push({ unitId: unit.unitId, hash });
-      }
+    const ids = new WeakMap<ServiceControlUnit, DataUnitId>();
+    const record = (unit: ServiceControlUnit) => {
+      const unitId = ids.get(unit);
+      const hash = refusedChangeHash(unit.bytes);
+      if (unitId !== undefined && hash !== undefined) carried.push({ unitId, hash });
     };
     const batches = function* (
       source: Iterable<readonly (ServiceControlProfileUnit & { readonly bytes: Uint8Array })[]>,
@@ -461,10 +461,12 @@ export class ServiceControlDataProfile {
         unit: ServiceControlProfileUnit & { readonly bytes: Uint8Array },
       ) => ServiceControlUnit,
     ) {
-      for (const batch of source) {
-        record(batch);
-        yield batch.map(offer);
-      }
+      for (const batch of source)
+        yield batch.map((u) => {
+          const unit = offer(u);
+          ids.set(unit, u.unitId);
+          return unit;
+        });
     };
     const offer = (unit: ServiceControlProfileUnit & { readonly bytes: Uint8Array }) => ({
       signer: unit.actor,
@@ -481,6 +483,7 @@ export class ServiceControlDataProfile {
       this.#options,
       batches(source, offer),
       this.#options.snapshotLimits,
+      record,
     );
     // Changes held outside the Snapshot survive: they are admitted again on top of it.
     const outside = this.#replica.unitsMissingFrom(replica);
