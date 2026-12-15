@@ -272,6 +272,89 @@ describe("ServiceControlDataProfile.snapshotBinding().load: a Snapshot with admi
     );
   });
 
+  it("handles a twin carrier with a disallowed class the same in either order", () => {
+    const { save, held } = offered();
+    const first = held[1] as (typeof held)[number];
+    const twin = { ...first, unitId: unitId() };
+    const bad = (u: { actor: PrincipalId; control?: unknown }) =>
+      u === twin ? "other" : signerClassOf(u);
+    for (const batch of [
+      [...held, twin],
+      [twin, ...held],
+    ]) {
+      const profile = new ServiceControlDataProfile({
+        ...options,
+        signerClassOf: bad,
+        coveredUnitBatches: () => [batch],
+      });
+      expect(() => profile.snapshotBinding().load?.(save)).toThrowError(
+        expect.objectContaining({ code: "PROFILE_INVALID" }),
+      );
+      // The failed load counts neither carrier as merged: the state is as it was.
+      expect(profile.has(twin.unitId)).toBe(false);
+      expect(profile.state().status).toBeUndefined();
+    }
+  });
+
+  it("fails a load once more than SNAPSHOT_WAITING_MAX units wait at the end of a batch", () => {
+    const WAITING_MAX = 1024;
+    const source = ServiceControlReplica.empty(options);
+    const written: ReturnType<typeof history> = [];
+    const write = (signer: PrincipalId, intents: ServiceControlIntent[], seq: number) => {
+      const cls = classes.get(toHex(signer)) as ServiceControlSignerClass;
+      const change = source.write({ signer, signerClass: cls, actorSeq: seq }, intents);
+      if (change === null) throw new Error("no change");
+      written.push({
+        unit: { unitId: unitId(), actor: signer, seq, control: "at-control-ref" },
+        value: checkChange(change.bytes),
+      });
+    };
+    write(root, [{ intent: "initialize", attemptId: "attempt-1", createdAt: T0 }], 1);
+    write(root, [{ intent: "approval.create", approval: approval(B) as never }], 2);
+    for (let i = 0; i < WAITING_MAX + 1; i++)
+      write(
+        B,
+        [
+          {
+            intent: "status.put",
+            fields: {
+              ...STATUS,
+              heartbeatAt: new Date(Date.parse(T0) + (i + 1) * 1000)
+                .toISOString()
+                .replace(".000Z", "Z"),
+            },
+          },
+        ],
+        i + 1,
+      );
+    const publisher = new ServiceControlDataProfile({ ...options, signerClassOf });
+    publisher.applyBatch(written);
+    const save = publisher.snapshotBinding().current();
+    const covered = written.map(({ unit, value }) => ({ ...unit, bytes: value.bytes }));
+    // Delivered newest first, one unit per batch: every earlier unit is still missing, so k units
+    // wait after the k-th batch (the root and approval come last, so the chain waits on them).
+    const load = (units: typeof covered) =>
+      new ServiceControlDataProfile({
+        ...options,
+        signerClassOf,
+        coveredUnitBatches: () => units.map((u) => [u]),
+      })
+        .snapshotBinding()
+        .load?.(save);
+    const [rootUnit, approvalUnit, ...chain] = covered as [
+      (typeof covered)[number],
+      (typeof covered)[number],
+      ...typeof covered,
+    ];
+    // WAITING_MAX waiting units are held; one more than that fails.
+    expect(() =>
+      load([...chain.slice(1).reverse(), rootUnit, approvalUnit, chain[0]!]),
+    ).not.toThrow();
+    expect(() => load([...chain.reverse(), rootUnit, approvalUnit])).toThrowError(
+      expect.objectContaining({ code: "MISSING_DEPENDENCY" }),
+    );
+  });
+
   it("admits against the class at control_ref: a failed admission leaves the state, replay follows", () => {
     const { units, save, held } = offered();
     // The host's table gives the service write no class: its change is refused as a unit would be.
