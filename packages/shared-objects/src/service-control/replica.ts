@@ -126,7 +126,11 @@ const refusal = (
  * peak memory does not grow with the length of C's history.
  */
 const SNAPSHOT_SLICE = 64;
-/** Units a Snapshot load may hold waiting for a dependency beyond one batch (causal delivery). */
+/**
+ * Units a Snapshot load may still hold waiting for a dependency when a batch ends (causal
+ * delivery): units waiting at that point depend on a later batch, as the batch itself is admitted
+ * whole. One more fails the load with MISSING_DEPENDENCY.
+ */
 const SNAPSHOT_WAITING_MAX = 1024;
 /**
  * The shadow's undo log while a Snapshot's history is admitted: each entry keeps a change's
@@ -227,9 +231,9 @@ export class ServiceControlReplica {
    * at once, only one batch beyond the replica. Every change of the Snapshot is still admitted
    * against the unit that carries it, byte for byte; a unit the Snapshot does not carry is
    * ignored. Causal order is required across batches: a unit whose dependency is in a later
-   * batch waits (as in any receive), and once more than SNAPSHOT_WAITING_MAX (1024) units wait
-   * beyond a batch the load fails with MISSING_DEPENDENCY instead of holding the history. Within
-   * a batch, and across batches within that bound, order does not matter.
+   * batch waits (as in any receive), and once more than SNAPSHOT_WAITING_MAX (1024) units are
+   * still waiting when a batch ends the load fails with MISSING_DEPENDENCY instead of holding
+   * the history. Within a batch, and across batches within that bound, order does not matter.
    */
   static fromSaveBatches(
     save: Uint8Array,
@@ -322,7 +326,7 @@ export class ServiceControlReplica {
       }
       for (const unit of twins) if (!checkTwin(unit)) late.push(unit);
       // Covered units come in causal order: only a bounded few may wait across batches.
-      if (waiting > SNAPSHOT_WAITING_MAX + batch.length) {
+      if (waiting > SNAPSHOT_WAITING_MAX) {
         A.free(replica.#doc);
         throw new LfcpError(
           "MISSING_DEPENDENCY",
