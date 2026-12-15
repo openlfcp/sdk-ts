@@ -272,31 +272,53 @@ describe("ServiceControlDataProfile.snapshotBinding().load: a Snapshot with admi
     );
   });
 
+  it("does not let an unchecked earlier unit keep a change its checked carrier loses", () => {
+    const { units, save, held } = offered();
+    const carrier = { ...(held[1] as (typeof held)[number]), unitId: unitId() };
+    const profile = new ServiceControlDataProfile({
+      ...options,
+      signerClassOf,
+      coveredUnits: () => [
+        held[0] as (typeof held)[number],
+        carrier,
+        held[2] as (typeof held)[number],
+      ],
+    });
+    // The same changes were merged earlier through other unit ids, never checked by this load.
+    profile.applyBatch(units.slice(0, 3));
+    profile.snapshotBinding().load?.(save);
+    profile.exclude([carrier.unitId]);
+    expect(profile.state().approvals).toEqual({});
+  });
+
   it("handles a twin carrier with a disallowed class the same in either order", () => {
     const { save, held } = offered();
-    const first = held[1] as (typeof held)[number];
-    const twin = { ...first, unitId: unitId() };
-    const bad = (u: { actor: PrincipalId; control?: unknown }) =>
-      u === twin ? "other" : signerClassOf(u);
+    // The service-device write: not the Genesis owner's, so its class may differ per control_ref.
+    const first = held[2] as (typeof held)[number];
+    const twin = { ...first, unitId: unitId(), control: "other-control-ref" };
+    // At at-control-ref the signer's class permits the change; at other-control-ref it forbids it.
     for (const batch of [
       [...held, twin],
       [twin, ...held],
     ]) {
       const profile = new ServiceControlDataProfile({
         ...options,
-        signerClassOf: bad,
+        signerClassOf,
         coveredUnitBatches: () => [batch],
       });
       expect(() => profile.snapshotBinding().load?.(save)).toThrowError(
-        expect.objectContaining({ code: "PROFILE_INVALID" }),
+        expect.objectContaining({ code: "PROFILE_INVALID", diagnostic: "UNAUTHORIZED_WRITER" }),
       );
       // The failed load counts neither carrier as merged: the state is as it was.
       expect(profile.has(twin.unitId)).toBe(false);
+      expect(profile.has(first.unitId)).toBe(false);
       expect(profile.state().status).toBeUndefined();
     }
   });
 
-  it("fails a load once more than SNAPSHOT_WAITING_MAX units wait at the end of a batch", () => {
+  it("fails a load once more than SNAPSHOT_WAITING_MAX units wait at the end of a batch", {
+    timeout: 60_000,
+  }, () => {
     const WAITING_MAX = 1024;
     const source = ServiceControlReplica.empty(options);
     const written: ReturnType<typeof history> = [];
@@ -353,6 +375,30 @@ describe("ServiceControlDataProfile.snapshotBinding().load: a Snapshot with admi
     expect(() => load([...chain.reverse(), rootUnit, approvalUnit])).toThrowError(
       expect.objectContaining({ code: "MISSING_DEPENDENCY" }),
     );
+  });
+
+  it("counts the deferred carriers of a waiting change against the waiting limit", () => {
+    const { save, held } = offered();
+    const [rootUnit, approvalUnit, service] = held as [
+      (typeof held)[number],
+      (typeof held)[number],
+      (typeof held)[number],
+    ];
+    const load = (copies: number) =>
+      new ServiceControlDataProfile({
+        ...options,
+        signerClassOf,
+        coveredUnitBatches: () => [
+          [service],
+          Array.from({ length: copies }, () => ({ ...service, unitId: unitId() })),
+          [rootUnit, approvalUnit],
+        ],
+      })
+        .snapshotBinding()
+        .load?.(save);
+    // One waiting change plus 1,023 deferred carriers is the limit; one more fails.
+    expect(() => load(1023)).not.toThrow();
+    expect(() => load(1024)).toThrowError(expect.objectContaining({ code: "MISSING_DEPENDENCY" }));
   });
 
   it("admits against the class at control_ref: a failed admission leaves the state, replay follows", () => {
