@@ -291,6 +291,24 @@ describe("ServiceControlDataProfile.snapshotBinding().load: a Snapshot with admi
     expect(profile.state().approvals).toEqual({});
   });
 
+  it("does not let an unchecked duplicate carrier from the receive path keep an excluded change", () => {
+    const { units, save, held } = offered();
+    const checked = held[2] as (typeof held)[number];
+    const profile = new ServiceControlDataProfile({
+      ...options,
+      signerClassOf,
+      coveredUnits: () => held,
+    });
+    profile.snapshotBinding().load?.(save);
+    // A twin of the service-device unit at a control_ref where its class forbids the write.
+    const twin = { ...(units[2] as (typeof units)[number]) };
+    twin.unit = { ...twin.unit, unitId: unitId(), control: "other-control-ref" };
+    const result = profile.applyBatch([twin]);
+    expect(result.rejected).toEqual([]);
+    profile.exclude([checked.unitId]);
+    expect(profile.state().status).toBeUndefined();
+  });
+
   it("handles a twin carrier with a disallowed class the same in either order", () => {
     const { save, held } = offered();
     // The service-device write: not the Genesis owner's, so its class may differ per control_ref.

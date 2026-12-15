@@ -135,6 +135,8 @@ export interface ServiceControlStagedOperation {
 interface Waiting {
   readonly unitId: DataUnitId;
   readonly hash: string;
+  /** Merged as a duplicate of a change already held: not checked against its own class at control_ref. */
+  readonly unchecked?: true;
 }
 
 /** Each entry's read state, to tell which ones changed. */
@@ -286,12 +288,16 @@ export class ServiceControlDataProfile {
     for (const w of [...this.#pending.values(), ...this.#held.values()])
       byHash.set(w.hash, [...(byHash.get(w.hash) ?? []), w]);
     const merged: DataUnitId[] = [];
+    const admitted = new Set(r.admitted);
     for (const hash of [...r.admitted, ...r.duplicates])
       for (const w of byHash.get(hash) ?? []) {
         const k = toHex(w.unitId);
         this.#pending.delete(k);
         this.#held.delete(k);
-        this.#merged.set(k, w);
+        this.#merged.set(
+          k,
+          admitted.has(hash) ? w : { unitId: w.unitId, hash: w.hash, unchecked: true },
+        );
         merged.push(w.unitId);
       }
     const rejected: ServiceControlBatchResult["rejected"][number][] = [];
@@ -339,8 +345,9 @@ export class ServiceControlDataProfile {
         index.delete(k);
       }
     }
-    // A change another remaining merged unit still carries stays.
-    for (const w of this.#merged.values()) excluded.delete(w.hash);
+    // A change another remaining checked merged unit still carries stays; an unchecked duplicate
+    // carrier never rescues it.
+    for (const w of this.#merged.values()) if (w.unchecked !== true) excluded.delete(w.hash);
     const hashes = [...excluded];
     if (hashes.length === 0) return Object.freeze({ objects: [], pending: [], released: [] });
     const heldBefore = new Set(this.#held.keys());
