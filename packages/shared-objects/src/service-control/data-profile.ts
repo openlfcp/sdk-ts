@@ -339,9 +339,8 @@ export class ServiceControlDataProfile {
         index.delete(k);
       }
     }
-    // A change another remaining unit still carries stays.
-    for (const index of [this.#merged, this.#pending, this.#held])
-      for (const w of index.values()) excluded.delete(w.hash);
+    // A change another remaining merged unit still carries stays.
+    for (const w of this.#merged.values()) excluded.delete(w.hash);
     const hashes = [...excluded];
     if (hashes.length === 0) return Object.freeze({ objects: [], pending: [], released: [] });
     const heldBefore = new Set(this.#held.keys());
@@ -495,6 +494,7 @@ export class ServiceControlDataProfile {
     // Changes held outside the Snapshot survive: they are admitted again on top of it.
     const outside = this.#replica.unitsMissingFrom(replica);
     this.#replica = replica;
+    const verified = new Set(carried.map(({ unitId }) => toHex(unitId)));
     for (const { unitId, hash } of carried) {
       if (replica.hasChange(hash)) {
         const k = toHex(unitId);
@@ -503,9 +503,10 @@ export class ServiceControlDataProfile {
         this.#merged.set(k, { unitId, hash });
       }
     }
-    // Merged units the Snapshot does not carry wait until the retry admits them.
+    // Merged units this load did not check as carriers wait again: an unchecked unit never keeps a
+    // change the Snapshot carries (its class at its control_ref is unknown here).
     for (const [k, m] of [...this.#merged])
-      if (!replica.hasChange(m.hash)) {
+      if (!verified.has(k) || !replica.hasChange(m.hash)) {
         this.#merged.delete(k);
         this.#pending.set(k, m);
       }

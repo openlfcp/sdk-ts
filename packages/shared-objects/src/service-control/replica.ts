@@ -283,7 +283,7 @@ export class ServiceControlReplica {
     // Each twin carrier is checked as its own unit (actor, sequence, signer class) and against the
     // class its change was admitted under; one that disagrees fails the load. A twin whose change
     // still waits for a dependency is checked once the batches are done (false: not yet known).
-    const late: ServiceControlUnit[] = [];
+    let late: ServiceControlUnit[] = [];
     const checkTwin = (unit: ServiceControlUnit): boolean => {
       try {
         const change = checkedChange(unit.bytes, unit.change);
@@ -325,8 +325,14 @@ export class ServiceControlReplica {
         if (onCarrier !== undefined) for (const unit of slice) onCarrier(unit);
       }
       for (const unit of twins) if (!checkTwin(unit)) late.push(unit);
-      // Covered units come in causal order: only a bounded few may wait across batches.
-      if (waiting > SNAPSHOT_WAITING_MAX) {
+      // A deferred carrier is released once its change is admitted.
+      late = late.filter((unit) => {
+        const hash = refusedChangeHash(unit.bytes);
+        return hash === undefined || !replica.#classes.has(hash) || !checkTwin(unit);
+      });
+      // Covered units come in causal order: only a bounded few may wait across batches, every
+      // carrier held for a dependency (deferred twins included) counting.
+      if (waiting + late.length > SNAPSHOT_WAITING_MAX) {
         A.free(replica.#doc);
         throw new LfcpError(
           "MISSING_DEPENDENCY",
