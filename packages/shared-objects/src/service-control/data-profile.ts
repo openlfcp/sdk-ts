@@ -290,16 +290,18 @@ export class ServiceControlDataProfile {
     const merged: DataUnitId[] = [];
     const admitted = new Set(r.admitted);
     for (const hash of [...r.admitted, ...r.duplicates])
-      for (const w of byHash.get(hash) ?? []) {
+      (byHash.get(hash) ?? []).forEach((w, i) => {
         const k = toHex(w.unitId);
         this.#pending.delete(k);
         this.#held.delete(k);
+        // Only the first carrier is the one the replica admitted the change under (its writer
+        // class was checked); a later carrier of the same batch is not checked against its own.
         this.#merged.set(
           k,
-          admitted.has(hash) ? w : { unitId: w.unitId, hash: w.hash, unchecked: true },
+          admitted.has(hash) && i === 0 ? w : { unitId: w.unitId, hash: w.hash, unchecked: true },
         );
         merged.push(w.unitId);
-      }
+      });
     const rejected: ServiceControlBatchResult["rejected"][number][] = [];
     for (const x of r.refused)
       for (const w of x.hash === undefined ? [] : (byHash.get(x.hash) ?? [])) {

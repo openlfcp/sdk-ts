@@ -309,6 +309,27 @@ describe("ServiceControlDataProfile.snapshotBinding().load: a Snapshot with admi
     expect(profile.state().status).toBeUndefined();
   });
 
+  it("does not let a carrier received in the same batch keep an excluded change", () => {
+    const { units, held } = offered();
+    const publisher = new ServiceControlDataProfile({ ...options, signerClassOf });
+    publisher.applyBatch(units.slice(0, 2));
+    const profile = new ServiceControlDataProfile({
+      ...options,
+      signerClassOf,
+      coveredUnits: () => held.slice(0, 2),
+    });
+    profile.snapshotBinding().load?.(publisher.snapshotBinding().current());
+    const checked = units[2] as (typeof units)[number];
+    const twin = {
+      ...checked,
+      unit: { ...checked.unit, unitId: unitId(), control: "other-control-ref" },
+    };
+    const result = profile.applyBatch([checked, twin]);
+    expect(result.rejected).toEqual([]);
+    profile.exclude([checked.unit.unitId]);
+    expect(profile.state().status).toBeUndefined();
+  });
+
   it("handles a twin carrier with a disallowed class the same in either order", () => {
     const { save, held } = offered();
     // The service-device write: not the Genesis owner's, so its class may differ per control_ref.
