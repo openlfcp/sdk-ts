@@ -274,6 +274,22 @@ describe("ServiceControlDataProfile.snapshotBinding().load: a Snapshot with admi
 
   it("does not let an unchecked earlier unit keep a change its checked carrier loses", () => {
     const { units, save, held } = offered();
+    const profile = new ServiceControlDataProfile({
+      ...options,
+      signerClassOf,
+      coveredUnits: () => held,
+    });
+    // The changes were merged earlier; their twins under other unit ids were never checked.
+    profile.applyBatch(units.slice(0, 3));
+    const twins = units.slice(0, 3).map((u) => ({ ...u, unit: { ...u.unit, unitId: unitId() } }));
+    profile.applyBatch(twins);
+    profile.snapshotBinding().load?.(save);
+    profile.exclude([(held[1] as (typeof held)[number]).unitId]);
+    expect(profile.state().approvals).toEqual({});
+  });
+
+  it("keeps a unit the receive path checked merged when a load does not cover it", () => {
+    const { units, save, held } = offered();
     const carrier = { ...(held[1] as (typeof held)[number]), unitId: unitId() };
     const profile = new ServiceControlDataProfile({
       ...options,
@@ -284,11 +300,12 @@ describe("ServiceControlDataProfile.snapshotBinding().load: a Snapshot with admi
         held[2] as (typeof held)[number],
       ],
     });
-    // The same changes were merged earlier through other unit ids, never checked by this load.
     profile.applyBatch(units.slice(0, 3));
     profile.snapshotBinding().load?.(save);
-    profile.exclude([carrier.unitId]);
-    expect(profile.state().approvals).toEqual({});
+    const tail = units[3] as (typeof units)[number];
+    const r = profile.applyBatch([tail]);
+    expect(r.pending).toEqual([]);
+    expect(profile.has((units[1] as (typeof units)[number]).unit.unitId)).toBe(true);
   });
 
   it("does not let an unchecked duplicate carrier from the receive path keep an excluded change", () => {

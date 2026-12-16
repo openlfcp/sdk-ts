@@ -512,13 +512,19 @@ export class ServiceControlDataProfile {
         this.#merged.set(k, { unitId, hash });
       }
     }
-    // Merged units this load did not check as carriers wait again: an unchecked unit never keeps a
-    // change the Snapshot carries (its class at its control_ref is unknown here).
-    for (const [k, m] of [...this.#merged])
-      if (!verified.has(k) || !replica.hasChange(m.hash)) {
+    // Merged units this load did not offer as carriers: one the receive path checked stays merged
+    // while its change is in the replica. An unchecked duplicate carrier never keeps a change (its
+    // class at its control_ref is unknown), and nothing offers its hash again, so it is dropped
+    // rather than left pending for good. A unit whose change the replica lacks waits again.
+    for (const [k, m] of [...this.#merged]) {
+      if (verified.has(k)) continue;
+      if (!replica.hasChange(m.hash)) {
         this.#merged.delete(k);
         this.#pending.set(k, m);
+      } else if (m.unchecked === true) {
+        this.#merged.delete(k);
       }
+    }
     this.#settle(replica.receiveChanges(outside), "rebuild", true);
   }
 }
