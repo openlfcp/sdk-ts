@@ -205,10 +205,23 @@ export function measureColdClient(snapshot, units, tail, options) {
   try {
     const file = join(dir, "c.bin");
     write(file, snapshot, units, tail, options);
-    const run = spawnSync(process.execPath, [...V8_CAPS, "--expose-gc", "--trace-gc", SELF, file], {
-      encoding: "utf8",
-      maxBuffer: 256 * MIB,
-    });
+    const run = spawnSync(
+      process.execPath,
+      [
+        ...V8_CAPS,
+        "--expose-gc",
+        "--trace-gc",
+        ...(process.env.LFCP_COLD_PROF === undefined
+          ? []
+          : ["--cpu-prof", `--cpu-prof-dir=${process.env.LFCP_COLD_PROF}`]),
+        SELF,
+        file,
+      ],
+      {
+        encoding: "utf8",
+        maxBuffer: 256 * MIB,
+      },
+    );
     if (run.status !== 0) throw new Error(`cold client exited ${run.status}: ${run.stderr}`);
     const lines = run.stdout.trim().split("\n");
     const figures = JSON.parse(lines.findLast((l) => l.startsWith("{")));

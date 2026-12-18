@@ -54,6 +54,16 @@ export interface ServiceControlProfileUnit {
   readonly control?: unknown;
 }
 
+/**
+ * A verified unit carrying a change of a Snapshot: its bytes, and the change checkChange returned
+ * for them when the caller has it (the decode of the unit's value, which is such a change), so
+ * that admission does not walk the same bytes again (A§3.5, svc-7).
+ */
+export type ServiceControlCoveredUnit = ServiceControlProfileUnit & {
+  readonly bytes: Uint8Array;
+  readonly change?: CheckedChange;
+};
+
 export interface ServiceControlDataProfileOptions extends ServiceControlOptions {
   /** §2.3 at the unit's control_ref; a unit without it is of class `other`. */
   readonly signerClassOf: (unit: ServiceControlProfileUnit) => ServiceControlSignerClass;
@@ -63,18 +73,19 @@ export interface ServiceControlDataProfileOptions extends ServiceControlOptions 
    * Snapshot does not cover is ignored). Absent: a Snapshot of C is not
    * loaded and the units are replayed.
    */
-  readonly coveredUnits?: (
-    save: Uint8Array,
-  ) => readonly (ServiceControlProfileUnit & { readonly bytes: Uint8Array })[];
+  readonly coveredUnits?: (save: Uint8Array) => readonly ServiceControlCoveredUnit[];
   /**
    * §2.5, svc-7: `coveredUnits` in batches. The profile admits each batch against the
    * Snapshot's changes and lets it go before the next is read, so a cold client holds one batch,
    * not the history the Snapshot covers. Preferred over `coveredUnits` when both are given; every
-   * change is still admitted against the unit that carries it.
+   * change is still admitted against the unit that carries it. Batches must come in causal order
+   * (a unit after the units its change depends on, as each actor's units and C's history are
+   * fetched): a load that finds more than a bounded few units still waiting for a dependency
+   * between batches fails with MISSING_DEPENDENCY and the units are replayed instead.
    */
   readonly coveredUnitBatches?: (
     save: Uint8Array,
-  ) => Iterable<readonly (ServiceControlProfileUnit & { readonly bytes: Uint8Array })[]>;
+  ) => Iterable<readonly ServiceControlCoveredUnit[]>;
   /** Snapshot expansion limits (SOP §13.1) for a loaded Snapshot; the floor by default. */
   readonly snapshotLimits?: SnapshotLimits;
 }
@@ -124,6 +135,8 @@ export interface ServiceControlStagedOperation {
 interface Waiting {
   readonly unitId: DataUnitId;
   readonly hash: string;
+  /** Merged as a duplicate of a change already held: not checked against its own class at control_ref. */
+  readonly unchecked?: true;
 }
 
 /** Each entry's read state, to tell which ones changed. */
@@ -159,6 +172,8 @@ export class ServiceControlDataProfile {
   #state: ServiceControlValidation;
   #prints: Map<string, string>;
   /** Merged units: unit ID hex → change hash. */
+  /** The unit the replica checked each change under (the first one offered or loaded). */
+  readonly #carrier = new Map<string, string>();
   readonly #merged = new Map<string, Waiting>();
   /** Units waiting for their dependencies, by unit ID hex. */
   readonly #pending = new Map<string, Waiting>();
@@ -254,7 +269,16 @@ export class ServiceControlDataProfile {
   ): ServiceControlBatchResult {
     const offered: ServiceControlUnit[] = [];
     for (const { unit, value } of units) {
-      this.#pending.set(toHex(unit.unitId), { unitId: unit.unitId, hash: value.hash });
+      const k = toHex(unit.unitId);
+      if (!this.#carrier.has(value.hash)) this.#carrier.set(value.hash, k);
+      // Only the carrier the replica checks the change under has its writer class checked; the
+      // mark stays with the unit through exclusion and rebuilds.
+      this.#pending.set(
+        k,
+        this.#carrier.get(value.hash) === k
+          ? { unitId: unit.unitId, hash: value.hash }
+          : { unitId: unit.unitId, hash: value.hash, unchecked: true },
+      );
       offered.push({
         signer: unit.actor,
         actorSeq: unit.seq,
@@ -276,18 +300,19 @@ export class ServiceControlDataProfile {
       byHash.set(w.hash, [...(byHash.get(w.hash) ?? []), w]);
     const merged: DataUnitId[] = [];
     for (const hash of [...r.admitted, ...r.duplicates])
-      for (const w of byHash.get(hash) ?? []) {
+      (byHash.get(hash) ?? []).forEach((w) => {
         const k = toHex(w.unitId);
         this.#pending.delete(k);
         this.#held.delete(k);
         this.#merged.set(k, w);
         merged.push(w.unitId);
-      }
+      });
     const rejected: ServiceControlBatchResult["rejected"][number][] = [];
     for (const x of r.refused)
       for (const w of x.hash === undefined ? [] : (byHash.get(x.hash) ?? [])) {
         const k = toHex(w.unitId);
         this.#pending.delete(k);
+        if (!x.held) this.#carrier.delete(w.hash);
         if (x.held) this.#held.set(k, w);
         else {
           this.#held.delete(k);
@@ -328,10 +353,11 @@ export class ServiceControlDataProfile {
         index.delete(k);
       }
     }
-    // A change another remaining unit still carries stays.
-    for (const index of [this.#merged, this.#pending, this.#held])
-      for (const w of index.values()) excluded.delete(w.hash);
+    // A change another remaining checked merged unit still carries stays; an unchecked duplicate
+    // carrier never rescues it.
+    for (const w of this.#merged.values()) if (w.unchecked !== true) excluded.delete(w.hash);
     const hashes = [...excluded];
+    for (const h of hashes) this.#carrier.delete(h);
     if (hashes.length === 0) return Object.freeze({ objects: [], pending: [], released: [] });
     const heldBefore = new Set(this.#held.keys());
     const { replica, result } = this.#replica.rebuildWithout(hashes);
@@ -375,6 +401,7 @@ export class ServiceControlDataProfile {
     this.#merged.clear();
     this.#pending.clear();
     this.#held.clear();
+    this.#carrier.clear();
     this.#refresh("rebuild");
   }
 
@@ -411,8 +438,12 @@ export class ServiceControlDataProfile {
           writes: () => [],
           committed: (unitIds) => {
             const unitId = unitIds[0];
-            if (unitId !== undefined)
+            if (unitId !== undefined) {
               this.#merged.set(toHex(unitId), { unitId, hash: change.hash });
+              // The writer's own commit is the checked carrier: a later unit offering the same
+              // change is a duplicate that is never checked.
+              if (!this.#carrier.has(change.hash)) this.#carrier.set(change.hash, toHex(unitId));
+            }
             this.#refresh("local");
           },
         };
@@ -442,35 +473,33 @@ export class ServiceControlDataProfile {
     const { coveredUnitBatches, coveredUnits } = this.#options;
     // Each unit the Snapshot carries, kept as its id and change hash only: the bytes are released
     // with their batch (the replica holds its own admitted copy).
-    // One unit per change (§2.5): the first to carry a hash is its carrier, as in the loader.
+    // Every unit that carries a change counts as merged, as #settle counts them (a change's hash
+    // names its bytes, so a twin carrier is byte for byte the admitted change).
+    // Only a carrier the replica verified (its own actor, sequence and class) is recorded.
     const carried: { unitId: DataUnitId; hash: string }[] = [];
-    const named = new Set<string>();
-    const record = (
-      batch: readonly (ServiceControlProfileUnit & { readonly bytes: Uint8Array })[],
-    ) => {
-      for (const unit of batch) {
-        const hash = refusedChangeHash(unit.bytes);
-        if (hash === undefined || named.has(hash)) continue;
-        named.add(hash);
-        carried.push({ unitId: unit.unitId, hash });
-      }
+    const ids = new WeakMap<ServiceControlUnit, DataUnitId>();
+    const record = (unit: ServiceControlUnit) => {
+      const unitId = ids.get(unit);
+      const hash = refusedChangeHash(unit.bytes);
+      if (unitId !== undefined && hash !== undefined) carried.push({ unitId, hash });
     };
     const batches = function* (
-      source: Iterable<readonly (ServiceControlProfileUnit & { readonly bytes: Uint8Array })[]>,
-      offer: (
-        unit: ServiceControlProfileUnit & { readonly bytes: Uint8Array },
-      ) => ServiceControlUnit,
+      source: Iterable<readonly ServiceControlCoveredUnit[]>,
+      offer: (unit: ServiceControlCoveredUnit) => ServiceControlUnit,
     ) {
-      for (const batch of source) {
-        record(batch);
-        yield batch.map(offer);
-      }
+      for (const batch of source)
+        yield batch.map((u) => {
+          const unit = offer(u);
+          ids.set(unit, u.unitId);
+          return unit;
+        });
     };
-    const offer = (unit: ServiceControlProfileUnit & { readonly bytes: Uint8Array }) => ({
+    const offer = (unit: ServiceControlCoveredUnit) => ({
       signer: unit.actor,
       actorSeq: unit.seq,
       signerClass: this.#options.signerClassOf(unit),
       bytes: unit.bytes,
+      ...(unit.change === undefined ? {} : { change: unit.change }),
     });
     const source =
       coveredUnitBatches !== undefined
@@ -481,24 +510,34 @@ export class ServiceControlDataProfile {
       this.#options,
       batches(source, offer),
       this.#options.snapshotLimits,
+      record,
     );
     // Changes held outside the Snapshot survive: they are admitted again on top of it.
     const outside = this.#replica.unitsMissingFrom(replica);
     this.#replica = replica;
+    const verified = new Set(carried.map(({ unitId }) => toHex(unitId)));
     for (const { unitId, hash } of carried) {
       if (replica.hasChange(hash)) {
         const k = toHex(unitId);
         this.#pending.delete(k);
         this.#held.delete(k);
         this.#merged.set(k, { unitId, hash });
+        if (!this.#carrier.has(hash)) this.#carrier.set(hash, k);
       }
     }
-    // Merged units the Snapshot does not carry wait until the retry admits them.
-    for (const [k, m] of [...this.#merged])
+    // Merged units this load did not offer as carriers: one the receive path checked stays merged
+    // while its change is in the replica. An unchecked duplicate carrier never keeps a change (its
+    // class at its control_ref is unknown), and nothing offers its hash again, so it is dropped
+    // rather than left pending for good. A unit whose change the replica lacks waits again.
+    for (const [k, m] of [...this.#merged]) {
+      if (verified.has(k)) continue;
       if (!replica.hasChange(m.hash)) {
         this.#merged.delete(k);
         this.#pending.set(k, m);
+      } else if (m.unchecked === true) {
+        this.#merged.delete(k);
       }
+    }
     this.#settle(replica.receiveChanges(outside), "rebuild", true);
   }
 }

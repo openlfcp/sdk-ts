@@ -126,7 +126,11 @@ const refusal = (
  * peak memory does not grow with the length of C's history.
  */
 const SNAPSHOT_SLICE = 64;
-/** Units a Snapshot load may hold waiting for a dependency beyond one batch (causal delivery). */
+/**
+ * Units a Snapshot load may still hold waiting for a dependency when a batch ends (causal
+ * delivery): units waiting at that point depend on a later batch, as the batch itself is admitted
+ * whole. One more fails the load with MISSING_DEPENDENCY.
+ */
 const SNAPSHOT_WAITING_MAX = 1024;
 /**
  * The shadow's undo log while a Snapshot's history is admitted: each entry keeps a change's
@@ -225,15 +229,18 @@ export class ServiceControlReplica {
    * fromSave with the verified carrying units given in batches, each released after its
    * writer-class admission (A§3.5, svc-7): a cold client never holds the units of a long history
    * at once, only one batch beyond the replica. Every change of the Snapshot is still admitted
-   * against the unit that carries it, byte for byte; units may come in any order (one that
-   * waits for its dependency is held, as in any receive) and a unit the Snapshot does not carry
-   * is ignored.
+   * against the unit that carries it, byte for byte; a unit the Snapshot does not carry is
+   * ignored. Causal order is required across batches: a unit whose dependency is in a later
+   * batch waits (as in any receive), and once more than SNAPSHOT_WAITING_MAX (1024) units are
+   * still waiting when a batch ends the load fails with MISSING_DEPENDENCY instead of holding
+   * the history. Within a batch, and across batches within that bound, order does not matter.
    */
   static fromSaveBatches(
     save: Uint8Array,
     options: ServiceControlOptions,
     batches: Iterable<readonly ServiceControlUnit[]>,
     limits: SnapshotLimits = SNAPSHOT_LIMITS_FLOOR,
+    onCarrier?: (unit: ServiceControlUnit) => void,
   ): ServiceControlReplica {
     checkSaveHeader(save);
     checkSnapshotExpansion(save, limits);
@@ -273,25 +280,64 @@ export class ServiceControlReplica {
     }
     const seen = new Set<string>();
     let waiting = 0;
+    // Each twin carrier is checked as its own unit (actor, sequence, signer class) and against the
+    // class its change was admitted under; one that disagrees fails the load. A twin whose change
+    // still waits for a dependency is checked once the batches are done (false: not yet known).
+    let late: ServiceControlUnit[] = [];
+    const checkTwin = (unit: ServiceControlUnit): boolean => {
+      try {
+        const change = checkedChange(unit.bytes, unit.change);
+        checkServiceControlUnit(change, unit, options);
+        const admitted = replica.#classes.get(change.hash);
+        if (admitted === undefined) return false;
+        // SC5 does not apply to the Genesis signer's initial change (profile §4): any valid
+        // carrier of it counts, whatever its class.
+        if (
+          change.deps.length > 0 &&
+          replica.#admission.writerClassAt(change.deps, unit) !== admitted
+        )
+          refuseServiceControl("UNAUTHORIZED_WRITER", "a carrier's writer class differs");
+      } catch (e) {
+        if (isWasmTrap(e)) throw e;
+        return fail(refusal(refusedChangeHash(unit.bytes), e));
+      }
+      onCarrier?.(unit);
+      return true;
+    };
     for (const batch of batches) {
       const carried: ServiceControlUnit[] = [];
+      const twins: ServiceControlUnit[] = [];
       for (const unit of batch) {
         // The unit is named by its current bytes, as replay names it.
         const hash = refusedChangeHash(unit.bytes);
         const digest = hash === undefined ? undefined : expected.get(hash);
-        if (hash === undefined || digest === undefined || seen.has(hash)) continue;
+        if (hash === undefined || digest === undefined) continue;
         if (!bytesEqual(sha256(unit.bytes), digest)) continue;
+        // Another carrier of a change: admitted once, but checked against its own unit below.
+        if (seen.has(hash)) {
+          twins.push(unit);
+          continue;
+        }
         seen.add(hash);
         carried.push(unit);
       }
       // Admitted in slices: the decodes of one slice are all a batch holds beyond the replica.
       for (let i = 0; i < carried.length; i += SNAPSHOT_SLICE) {
-        const result = replica.receiveChanges(carried.slice(i, i + SNAPSHOT_SLICE));
+        const slice = carried.slice(i, i + SNAPSHOT_SLICE);
+        const result = replica.receiveChanges(slice);
         if (result.refused[0] !== undefined) return fail(result.refused[0]);
         waiting = result.waiting.length;
+        if (onCarrier !== undefined) for (const unit of slice) onCarrier(unit);
       }
-      // Covered units come in causal order: only a bounded few may wait across batches.
-      if (waiting > SNAPSHOT_WAITING_MAX + batch.length) {
+      for (const unit of twins) if (!checkTwin(unit)) late.push(unit);
+      // A deferred carrier is released once its change is admitted.
+      late = late.filter((unit) => {
+        const hash = refusedChangeHash(unit.bytes);
+        return hash === undefined || !replica.#classes.has(hash) || !checkTwin(unit);
+      });
+      // Covered units come in causal order: only a bounded few may wait across batches, every
+      // carrier held for a dependency (deferred twins included) counting.
+      if (waiting + late.length > SNAPSHOT_WAITING_MAX) {
         A.free(replica.#doc);
         throw new LfcpError(
           "MISSING_DEPENDENCY",
@@ -299,6 +345,7 @@ export class ServiceControlReplica {
         );
       }
     }
+    for (const unit of late) if (!checkTwin(unit)) return fail();
     if (seen.size !== expected.size) {
       const missing = [...expected.keys()].find((h) => !seen.has(h)) as string;
       A.free(replica.#doc);
