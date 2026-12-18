@@ -8,7 +8,8 @@ remove or rename any.
 
 A patch release for the cold client on a long history of C (service-control).
 Loading a Snapshot through `coveredUnitBatches` now counts every unit that
-carries an admitted change as merged, as the unit-by-unit path does (0.6.2
+carries an admitted change and passes its own admission checks (actor,
+sequence and writer class at its control_ref) as merged, as the unit-by-unit path does (0.6.2
 counted only the first carrier). The causal-order requirement of
 `coveredUnitBatches` and `ServiceControlReplica.fromSaveBatches` is
 documented. The cold-client bench now also asserts the 10 s load budget next
