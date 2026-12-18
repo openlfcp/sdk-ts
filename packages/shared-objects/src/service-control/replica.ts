@@ -292,7 +292,10 @@ export class ServiceControlReplica {
         if (admitted === undefined) return false;
         // SC5 does not apply to the Genesis signer's initial change (profile §4): any valid
         // carrier of it counts, whatever its class.
-        if (change.deps.length > 0 && replica.#admission.writerClassAt(change.deps, unit) !== admitted)
+        if (
+          change.deps.length > 0 &&
+          replica.#admission.writerClassAt(change.deps, unit) !== admitted
+        )
           refuseServiceControl("UNAUTHORIZED_WRITER", "a carrier's writer class differs");
       } catch (e) {
         if (isWasmTrap(e)) throw e;
