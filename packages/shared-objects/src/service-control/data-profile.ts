@@ -269,8 +269,16 @@ export class ServiceControlDataProfile {
   ): ServiceControlBatchResult {
     const offered: ServiceControlUnit[] = [];
     for (const { unit, value } of units) {
-      this.#pending.set(toHex(unit.unitId), { unitId: unit.unitId, hash: value.hash });
-      if (!this.#carrier.has(value.hash)) this.#carrier.set(value.hash, toHex(unit.unitId));
+      const k = toHex(unit.unitId);
+      if (!this.#carrier.has(value.hash)) this.#carrier.set(value.hash, k);
+      // Only the carrier the replica checks the change under has its writer class checked; the
+      // mark stays with the unit through exclusion and rebuilds.
+      this.#pending.set(
+        k,
+        this.#carrier.get(value.hash) === k
+          ? { unitId: unit.unitId, hash: value.hash }
+          : { unitId: unit.unitId, hash: value.hash, unchecked: true },
+      );
       offered.push({
         signer: unit.actor,
         actorSeq: unit.seq,
@@ -296,12 +304,7 @@ export class ServiceControlDataProfile {
         const k = toHex(w.unitId);
         this.#pending.delete(k);
         this.#held.delete(k);
-        // Only the carrier the replica checked the change under has had its writer class
-        // checked; any other carrier of the same change is not checked against its own.
-        this.#merged.set(
-          k,
-          this.#carrier.get(hash) === k ? w : { unitId: w.unitId, hash: w.hash, unchecked: true },
-        );
+        this.#merged.set(k, w);
         merged.push(w.unitId);
       });
     const rejected: ServiceControlBatchResult["rejected"][number][] = [];
@@ -435,8 +438,12 @@ export class ServiceControlDataProfile {
           writes: () => [],
           committed: (unitIds) => {
             const unitId = unitIds[0];
-            if (unitId !== undefined)
+            if (unitId !== undefined) {
               this.#merged.set(toHex(unitId), { unitId, hash: change.hash });
+              // The writer's own commit is the checked carrier: a later unit offering the same
+              // change is a duplicate that is never checked.
+              if (!this.#carrier.has(change.hash)) this.#carrier.set(change.hash, toHex(unitId));
+            }
             this.#refresh("local");
           },
         };
