@@ -172,6 +172,8 @@ export class ServiceControlDataProfile {
   #state: ServiceControlValidation;
   #prints: Map<string, string>;
   /** Merged units: unit ID hex → change hash. */
+  /** The unit the replica checked each change under (the first one offered or loaded). */
+  readonly #carrier = new Map<string, string>();
   readonly #merged = new Map<string, Waiting>();
   /** Units waiting for their dependencies, by unit ID hex. */
   readonly #pending = new Map<string, Waiting>();
@@ -268,6 +270,7 @@ export class ServiceControlDataProfile {
     const offered: ServiceControlUnit[] = [];
     for (const { unit, value } of units) {
       this.#pending.set(toHex(unit.unitId), { unitId: unit.unitId, hash: value.hash });
+      if (!this.#carrier.has(value.hash)) this.#carrier.set(value.hash, toHex(unit.unitId));
       offered.push({
         signer: unit.actor,
         actorSeq: unit.seq,
@@ -288,17 +291,16 @@ export class ServiceControlDataProfile {
     for (const w of [...this.#pending.values(), ...this.#held.values()])
       byHash.set(w.hash, [...(byHash.get(w.hash) ?? []), w]);
     const merged: DataUnitId[] = [];
-    const admitted = new Set(r.admitted);
     for (const hash of [...r.admitted, ...r.duplicates])
-      (byHash.get(hash) ?? []).forEach((w, i) => {
+      (byHash.get(hash) ?? []).forEach((w) => {
         const k = toHex(w.unitId);
         this.#pending.delete(k);
         this.#held.delete(k);
-        // Only the first carrier is the one the replica admitted the change under (its writer
-        // class was checked); a later carrier of the same batch is not checked against its own.
+        // Only the carrier the replica checked the change under has had its writer class
+        // checked; any other carrier of the same change is not checked against its own.
         this.#merged.set(
           k,
-          admitted.has(hash) && i === 0 ? w : { unitId: w.unitId, hash: w.hash, unchecked: true },
+          this.#carrier.get(hash) === k ? w : { unitId: w.unitId, hash: w.hash, unchecked: true },
         );
         merged.push(w.unitId);
       });
@@ -307,6 +309,7 @@ export class ServiceControlDataProfile {
       for (const w of x.hash === undefined ? [] : (byHash.get(x.hash) ?? [])) {
         const k = toHex(w.unitId);
         this.#pending.delete(k);
+        if (!x.held) this.#carrier.delete(w.hash);
         if (x.held) this.#held.set(k, w);
         else {
           this.#held.delete(k);
@@ -351,6 +354,7 @@ export class ServiceControlDataProfile {
     // carrier never rescues it.
     for (const w of this.#merged.values()) if (w.unchecked !== true) excluded.delete(w.hash);
     const hashes = [...excluded];
+    for (const h of hashes) this.#carrier.delete(h);
     if (hashes.length === 0) return Object.freeze({ objects: [], pending: [], released: [] });
     const heldBefore = new Set(this.#held.keys());
     const { replica, result } = this.#replica.rebuildWithout(hashes);
@@ -394,6 +398,7 @@ export class ServiceControlDataProfile {
     this.#merged.clear();
     this.#pending.clear();
     this.#held.clear();
+    this.#carrier.clear();
     this.#refresh("rebuild");
   }
 
@@ -510,6 +515,7 @@ export class ServiceControlDataProfile {
         this.#pending.delete(k);
         this.#held.delete(k);
         this.#merged.set(k, { unitId, hash });
+        if (!this.#carrier.has(hash)) this.#carrier.set(hash, k);
       }
     }
     // Merged units this load did not offer as carriers: one the receive path checked stays merged
