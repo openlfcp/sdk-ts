@@ -173,6 +173,73 @@ describe("ServiceControlDataProfile.snapshotBinding().load: a Snapshot with admi
     return { units, save, held };
   }
 
+  it("retains a valid replacement when a waiting unchecked carrier is excluded", () => {
+    const { units, save, held } = offered();
+    const profile = new ServiceControlDataProfile({
+      ...options,
+      signerClassOf,
+      coveredUnits: () => held,
+    });
+    profile.snapshotBinding().load?.(save);
+    const checked = units[2];
+    if (checked === undefined) throw new Error("missing unit");
+    const unchecked = {
+      ...checked,
+      unit: { ...checked.unit, unitId: unitId(), control: "other-control-ref" },
+    };
+    profile.applyBatch([unchecked]);
+    profile.exclude([checked.unit.unitId]);
+    expect(profile.state().status).toBeUndefined();
+    const replacement = { ...checked, unit: { ...checked.unit, unitId: unitId() } };
+    profile.applyBatch([replacement]);
+    expect(profile.state().status?.state).toBe("running");
+    profile.exclude([unchecked.unit.unitId]);
+    expect(profile.state().status?.state).toBe("running");
+  });
+
+  it("loads both valid carriers of the Genesis device's initial change regardless of class", () => {
+    const genesisOptions = { ...options, genesisSigner: personal };
+    const source = ServiceControlReplica.empty(genesisOptions);
+    const change = source.write({ signer: personal, signerClass: "personal", actorSeq: 1 }, [
+      { intent: "initialize", attemptId: "attempt-1", createdAt: T0 },
+    ]);
+    if (change === null) throw new Error("no change");
+    const save = source.save();
+    const individual = (control: string) => ({
+      unitId: unitId(),
+      actor: personal,
+      seq: 1,
+      bytes: change.bytes,
+      control,
+    });
+    const first = individual("at-control-ref");
+    const second = individual("other-control-ref");
+    const load = (covered: (typeof first)[]) => {
+      const profile = new ServiceControlDataProfile({
+        ...genesisOptions,
+        signerClassOf,
+        coveredUnits: () => covered,
+      });
+      profile.snapshotBinding().load?.(save);
+      for (const carrier of covered) expect(profile.has(carrier.unitId)).toBe(true);
+    };
+    load([first]);
+    load([second]);
+    const together = [
+      [first, second],
+      [second, first],
+    ];
+    const errors = together.map((order) => {
+      try {
+        load(order);
+        return undefined;
+      } catch (error) {
+        return String(error);
+      }
+    });
+    expect(errors).toEqual([undefined, undefined]);
+  });
+
   it("loads the Snapshot after admitting its changes, then replays only the tail", () => {
     const { units, save, held } = offered();
     const profile = new ServiceControlDataProfile({
