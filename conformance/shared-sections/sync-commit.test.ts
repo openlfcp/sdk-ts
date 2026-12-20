@@ -643,6 +643,13 @@ describe("dropping a refused import (svc-17)", () => {
     // The rollback survives a restart.
     const after = await d.restart();
     expect(after.profile.replica.task(T)).toBeUndefined();
+    // After the restart the queue sends neither the refused unit nor the dependent.
+    const queue = new OutboundQueue({ storage: d.storage });
+    const sent = (await queue.next(d.R, new Date().toISOString())).flatMap((m) => m.itemIds);
+    expect(sent.map(toHex)).not.toContain(toHex(refused.unitIds[0] as Uint8Array));
+    expect(sent.map(toHex)).not.toContain(toHex(second.unitIds[0] as Uint8Array));
+    const kept = await d.storage.outbound.get(second.unitIds[0] as never);
+    expect(kept?.blocked?.reason).toBe("rejected");
 
     // The user's intent is authored again, on the rolled-back state.
     const resend = await d.sync.commit(d.R, tasks(1), { operationId: "resend" });

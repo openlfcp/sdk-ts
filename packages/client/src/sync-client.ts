@@ -2478,7 +2478,20 @@ export class SyncClient {
               queued.push(id);
           if (queued.length > 0)
             await this.#o.storage.commit(
-              queued.map((unitId) => ({ op: "set-accepted" as const, unitId, accepted: false })),
+              queued.flatMap((unitId) => [
+                { op: "set-accepted" as const, unitId, accepted: false },
+                // Their bytes still name a dropped predecessor, so a server that never
+                // had it cannot validate them: keep them out of outgoing batches. The
+                // bytes stay queued, blocked, as the pending intent.
+                {
+                  op: "update-outbound" as const,
+                  itemId: unitId as unknown as Hash32,
+                  blocked: {
+                    reason: "rejected" as const,
+                    detail: "its predecessor was dropped (dropRejected)",
+                  },
+                },
+              ]),
             );
           // The rollback survives a restart: persist the profile state before the
           // refused items leave the queue.
