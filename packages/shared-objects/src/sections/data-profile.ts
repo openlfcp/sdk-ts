@@ -120,7 +120,7 @@ export interface SectionsCommitBinding {
   /** SDK-SECTIONS-INTEGRATION-01 §4.3: ready or importing; undefined before section.create. */
   section(): "ready" | "importing" | undefined;
   /** The checkpoint of the current state, to persist after a rollback (dropRejected). */
-  checkpointWrite(): {
+  checkpointWrite?(): {
     readonly op: "put-profile-checkpoint";
     readonly checkpoint: SectionsCheckpoint;
   };
