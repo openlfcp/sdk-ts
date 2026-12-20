@@ -197,6 +197,7 @@ async function device(
       epoch: { ...e0, dekRef: dekSecretRef(chain.R, dataEpoch(0n)) },
     },
   ]);
+  const excluded: (readonly DataUnitId[])[] = [];
   const handler: DataProfileHandler<string> = {
     dataProfile: PROFILE,
     codecFor: () => TEXT,
@@ -209,7 +210,10 @@ async function device(
           ? { merged: [], objects: [], diagnostics: [], held: "held" }
           : { merged: [u.unitId], objects: [], diagnostics: [] };
     },
-    exclude: () => ({ objects: [], pending: [] }),
+    exclude: (ids) => {
+      excluded.push(ids);
+      return { objects: [], pending: [] };
+    },
   };
   const model = {
     section: undefined as "ready" | "importing" | undefined,
@@ -281,7 +285,7 @@ async function device(
     await settle(100);
     await d.sync.idle();
   };
-  const d = { storage, sync, events, model, live, at, reopen };
+  const d = { storage, sync, events, model, live, at, reopen, excluded };
   return d;
 }
 
@@ -428,6 +432,57 @@ describe("batch status from server evidence (§4.1)", () => {
     expect(b?.rejection?.code).toBe("AUTHORIZATION_FAILED");
     expect(b?.rejection?.unitIds.map(toHex)).toEqual(receipt.unitIds.map(toHex));
     expect(kinds(d.events).at(-1)).toBe("batch:rejected");
+  });
+});
+
+describe("dropping a refused unit (svc-17)", () => {
+  it("rolls the profile back, removes the outbound item and lets a new batch be accepted", async () => {
+    const server = new FakeServer();
+    const chain = chainFor(236);
+    const srv = serve(server, chain);
+    srv.put = ERROR_CODE.AUTHORIZATION_FAILED;
+    const d = await device(server, chain);
+    await d.live();
+    const refused = await d.sync.commit(chain.R, ["a"], { operationId: "op-1" });
+    await settle(50);
+    await d.sync.idle();
+    const [unitId] = refused.unitIds;
+    expect(unitId).toBeDefined();
+    const id = unitId as DataUnitId;
+    expect((await d.storage.outbound.get(id as never))?.blocked?.reason).toBe("rejected");
+
+    const result = await d.sync.dropRejected(chain.R, [id]);
+    expect(result.pending).toEqual([]);
+    expect(await d.storage.outbound.get(id as never)).toBeUndefined();
+    const row = await d.storage.dataUnits.get(id);
+    expect(row).toMatchObject({ status: "local-failure", accepted: false });
+    expect(d.excluded.map((u) => u.map(toHex))).toEqual([[toHex(id)]]);
+    // A second drop finds no refused item and changes nothing.
+    await expect(d.sync.dropRejected(chain.R, [id])).rejects.toThrow(/not a refused outbound unit/);
+
+    // The user's intent is authored again, and this time the server accepts.
+    srv.put = "ack";
+    const again = await d.sync.commit(chain.R, ["a"], { operationId: "op-2" });
+    await settle(50);
+    await d.sync.idle();
+    expect((await batchStatus(d.storage, chain.R, "op-2", 2n))?.status).toBe("accepted");
+    expect(again.unitIds.map(toHex)).not.toContain(toHex(id));
+  });
+
+  it("refuses a unit that is not blocked as refused", async () => {
+    const server = new FakeServer();
+    const chain = chainFor(237);
+    const srv = serve(server, chain);
+    srv.put = "silent";
+    const d = await device(server, chain);
+    await d.live();
+    const r = await d.sync.commit(chain.R, ["a"], { operationId: "op-1" });
+    await settle(50);
+    await d.sync.idle();
+    await expect(d.sync.dropRejected(chain.R, [...r.unitIds])).rejects.toThrow(
+      /not a refused outbound unit/,
+    );
+    expect(await d.storage.outbound.get(r.unitIds[0] as never)).toBeDefined();
   });
 });
 
